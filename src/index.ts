@@ -1,0 +1,23 @@
+export { parseDocument, isFormalId } from "./document.js";
+export type { AttributeValue, DocumentDiagnostic, DocumentHeading, DocumentKind, DocumentQuestion, ParsedDocument } from "./document.js";
+export { buildDocumentIndex, checkDocuments } from "./check.js";
+export type { CheckDiagnostic, CheckResult, DocumentIndex, IdDefinition, RenameDiagnostic, RenamePair, RenameValidation } from "./check.js";
+export { formatDocument } from "./format.js";
+export type { FormatResult } from "./format.js";
+export { checkWorkspace, checkWorkspaceFormat, collectDocuments, formatWorkspace, WorkspaceError } from "./workspace.js";
+export type { DocumentWorkspace, FormatCheckResult, FormatFileIssue, FormatWriteResult } from "./workspace.js";
+export type { DocumentReference, ReferenceKind } from "./markdown.js";
+export type { DocumentSource, SourceRange } from "./source.js";
+export { EditingError, EditingSession, initializeRevisionStore } from "./editing.js";
+export type { CommitInput, CommitResult, DocumentChanges, EditingStatus, HtmlGenerationInput, HtmlGenerationResult, HtmlGenerator,
+  RevisionViewInput, SpecQueryInput } from "./editing.js";
+export { generateHtml } from "./html-generation.js";
+export { initialDraft } from "./draft.js";
+export type { ActiveState, Boundary, EditingState, RevisionId, RevisionSummary, WaitingState } from "./revision-data.js";
+export type { RestoredRevision } from "./revision-store.js";
+export type { Interruption } from "./session-store.js";
+export { SpecQueryError } from "./spec-content.js";
+export type { ComparisonSide, SpecReference, SpecSource } from "./spec-content.js";
+export { compareRevisions } from "./revision-compare.js";
+export type { ComparisonPart, ComparisonSelection, RawComparisonPart, RevisionChange, RevisionComparison } from "./revision-compare.js";
+export type { QueryFormat, SpecQuestion, SpecReadResult, SpecSelection } from "./spec-query.js";
