@@ -1,7 +1,8 @@
 import type { HtmlContent, HtmlDocument, HtmlSection } from "./html-content.js";
+import type { createHtmlDiff } from "./html-diff.js";
 
 /** 生成時に関数本体を同梱する。実行時はブラウザーの DOM と生成データだけに依存する。 */
-export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): void {
+export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void, detailedDiff: typeof createHtmlDiff): void {
   const data = JSON.parse(document.getElementById("docfolio-data")!.textContent!) as HtmlContent;
   const versions = [...data.revisions, "current"];
   const list = document.getElementById("documents")!;
@@ -21,19 +22,23 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
 
   interface Location { page?: string; from?: string; to: string; side?: string; id?: string }
   interface Destination { version: string; doc: HtmlDocument; section: HtmlSection }
+  interface ComparisonFocus { id?: string; side?: string; reference?: boolean }
   interface Column { body: HTMLElement; id?: string }
   interface Display { left: Column; right?: Column }
+  interface ScrollPositions { left: number; right?: number }
   let route: Location;
   let display: Display | undefined;
-  const history: Display[] = [];
+  const history: { display: Display; positions: ScrollPositions }[] = [];
   const documentsByVersion = new Map(data.sides.map((side) =>
     [side.version, new Map(side.documents.map((doc) => [doc.key, doc]))]));
   const destinations = new Map(data.sides.map(({ version, documents }) => [version, new Map(
     documents.flatMap((doc) => doc.sections.map((section) => [section.id, { version, doc, section }] as const)),
   )]));
+  const destinationsByShortId = new Map([...destinations].map(([version, entries]) => [version, new Map(
+    [...entries.values()].flatMap((entry) => entry.section.shortId ? [[entry.section.shortId, entry] as const] : []),
+  )]));
   const checkBoxes = new WeakMap<HTMLInputElement, { shortId: string; versionText: HTMLElement }>();
   const markup = new WeakMap<HtmlDocument, HTMLElement>();
-  const scrollPositions = new WeakMap<HTMLElement, number>();
   const newestFirst = [...data.revisions].reverse();
 
   /** 画面表示名にだけ現在の編集内容のラベルを使う。 */
@@ -130,6 +135,14 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     heading.prepend(panel);
   }
 
+  /** 本文の見出し文字列や参照用の属性には手を加えず、正式IDを別行に置く。 */
+  function addHeadingId(heading: HTMLElement, id: string): void {
+    const line = document.createElement("small");
+    line.className = "heading-id";
+    line.textContent = id;
+    heading.before(line);
+  }
+
   /** 生成器がエスケープした HTML だけを DOM として取り込む。 */
   function source(doc: HtmlDocument): HTMLElement {
     const cached = markup.get(doc);
@@ -175,10 +188,10 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
   /** 文書内の参照を、本文の比較側が決めたリンク先に結び付ける。 */
   function decorate(root: ParentNode, version: string): void {
     for (const link of root.querySelectorAll<HTMLAnchorElement>("a[data-ref]")) {
-      link.dataset.version = version;
+      link.dataset.version = link.closest<HTMLElement>("[data-side]")?.dataset.side ?? version;
       const target = destination(link);
       if (target && link.dataset.kind === "spec") {
-        link.href = url({ ...route, page: target.doc.key, side: version, id: target.section.id });
+        link.href = url({ ...route, page: target.doc.key, side: target.version, id: target.section.id });
       } else {
         link.setAttribute("href", "#");
       }
@@ -191,7 +204,7 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     return destinations.get(link.dataset.version ?? "")?.get(link.dataset.ref ?? "");
   }
 
-  /** 単独表示と参照ペインは常に一つの版のMarkdown全体を表示する。 */
+  /** 単独の閲覧では一つの版のMarkdown全体を表示する。 */
   function fullDocument(version: string, doc: HtmlDocument, id?: string): Column {
     const body = document.createElement("article");
     body.append(...[...source(doc).childNodes].map((node) => node.cloneNode(true)));
@@ -201,6 +214,9 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
         const heading = findHeading(body, section.id);
         if (heading) addCheck(heading, section);
       }
+    }
+    for (const heading of body.querySelectorAll<HTMLElement>("[data-heading]")) {
+      addHeadingId(heading, heading.dataset.heading!);
     }
     return { body, id };
   }
@@ -230,10 +246,12 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     ];
   }
 
-  /** 参照切れの有無は参照先側の状態なので、本文の同一性には使わない。 */
+  /** 正式IDの改名と参照切れは別に扱い、本文の同一性には使わない。 */
   function blockKey(node: ChildNode): string {
     if (!(node instanceof Element)) return `text:${node.textContent}`;
     const copy = node.cloneNode(true) as Element;
+    copy.removeAttribute("data-heading");
+    for (const heading of copy.querySelectorAll("[data-heading]")) heading.removeAttribute("data-heading");
     const broken = [...copy.querySelectorAll("a[data-error]")];
     if (copy.matches("a[data-error]")) broken.push(copy);
     for (const link of broken) {
@@ -353,8 +371,134 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     return positions;
   }
 
-  /** 同じ構造に対応する部分だけをたどり、比較元から除く共通参照を集める。 */
-  function commonReferences(before: ChildNode[], after: ChildNode[], removed: Set<ChildNode>): void {
+  /** 参照切れの有無を除き、段落内の参照の表記・種別・参照先を出現順に識別する。 */
+  function paragraphReferences(node: ChildNode): string[] {
+    return node instanceof HTMLParagraphElement ? [...node.querySelectorAll("a[data-ref]")].map(blockKey) : [];
+  }
+
+  /** 片側にしかない参照の境界を畳み、共通参照に対する本文の位置を保つ。 */
+  function aroundSharedReferences(refs: string[], text: string[][], shared: ReadonlySet<string>): string[][] {
+    const result = [[...text[0]]];
+    for (const [i, ref] of refs.entries()) {
+      if (shared.has(ref)) result.push([...text[i + 1]]);
+      else result.at(-1)!.push(...text[i + 1]);
+    }
+    return result;
+  }
+
+  /** 一致境界の内側で、共通参照の位置と局所的な本文変更から段落を対応付ける。 */
+  function paragraphMatches(before: ChildNode[], after: ChildNode[], oldGap: number[], newGap: number[],
+    fixed: [number, number][]): [number, number][] {
+    if (typeof Intl.Segmenter !== "function") return [];
+    const candidates = (nodes: ChildNode[], gap: number[]) => gap.flatMap((index) => {
+      const refs = paragraphReferences(nodes[index]);
+      return refs.length ? [{ index, refs, positions: uniquePositions(refs), text: referenceContext(nodes[index]) }] : [];
+    });
+    const old = candidates(before, oldGap);
+    const next = candidates(after, newGap);
+    if (!old.length || !next.length || old.length * next.length > 250_000) return [];
+
+    // 一般の語句の置換では、二語の比較単位で同じ語位置に残る完全な一語を手掛かりにする。
+    const segmenter = new Intl.Segmenter("ja", { granularity: "word" });
+    const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    const terms = new Map<string, string[]>();
+    /** 比較単位が二語の複合語なら、構成語を再利用できるようにする。 */
+    function compound(unit: string): string[] {
+      const cached = terms.get(unit);
+      if (cached) return cached;
+      const parts = [...segmenter.segment(unit)];
+      const words = parts.length === 2 && parts.every((part) => part.isWordLike) ? parts.map((part) => part.segment) : [];
+      terms.set(unit, words);
+      return words;
+    }
+
+    /** 同じ位置の共通本文を残す一書記素の置換かを調べる。 */
+    function singleReplacement(left: string, right: string, retained: boolean): boolean {
+      const a = [...graphemes.segment(left)].map(({ segment }) => segment);
+      const b = [...graphemes.segment(right)].map(({ segment }) => segment);
+      if (a.length !== b.length) return false;
+      let replaced = false;
+      for (const [i, unit] of a.entries()) {
+        if (unit === b[i]) {
+          retained ||= /[\p{L}\p{N}\p{S}]/u.test(unit);
+        } else {
+          if (replaced) return false;
+          replaced = true;
+        }
+      }
+      return replaced && retained;
+    }
+
+    /** 参照間の本文が同一か、残った文脈を伴う局所的な変更かを判定する。 */
+    function localText(left: string[][], right: string[][], allowSame: boolean, uniqueRefs = false): boolean {
+      let retained = false;
+      let replacement: [string, string] | undefined;
+      const aligned = left.every((units, i) => units.length === right[i]?.length && units.every((unit, j) => {
+        const other = right[i][j];
+        if (unit === other) {
+          retained ||= !contextSeparator.test(unit);
+          return true;
+        }
+        if (replacement) return false;
+        replacement = [unit, other];
+        return true;
+      }));
+      if (!aligned) return false;
+      if (!replacement) return allowSame && retained;
+      const [before, after] = replacement;
+      const a = compound(before);
+      const b = compound(after);
+      // 句読点や共通リンクだけでは足りない。参照順が同じで各参照を一意に区別できる場合は、
+      // 別の本文単位だけでなく、置換を含む単位の中で同じ位置に残った文字も根拠にする。
+      return (a.length === 2 && b.length === 2 && a.some((word, k) => word === b[k])) ||
+        (uniqueRefs && !contextSeparator.test(before) && !contextSeparator.test(after) &&
+          singleReplacement(before, after, retained));
+    }
+
+    /** 共通アンカーを一意な順序で区別できる場合だけ、参照の増減を無視して本文を比較する。 */
+    function sameContext(left: typeof old[number], right: typeof next[number]): boolean {
+      if (left.refs.length === right.refs.length && left.refs.every((ref, i) => ref === right.refs[i])) {
+        return localText(left.text, right.text, false, left.positions.size === left.refs.length);
+      }
+      const shared = new Set(left.refs.filter((ref) => right.positions.has(ref)));
+      if (!shared.size || [...shared].some((ref) => left.positions.get(ref) === -1 || right.positions.get(ref) === -1)) return false;
+      const oldOrder = left.refs.filter((ref) => shared.has(ref));
+      const newOrder = right.refs.filter((ref) => shared.has(ref));
+      return oldOrder.every((ref, i) => ref === newOrder[i]) &&
+        localText(aroundSharedReferences(left.refs, left.text, shared), aroundSharedReferences(right.refs, right.text, shared), true);
+    }
+
+    // 本文と参照列に基づく候補であり、同じ構造を持つ削除・追加の編集意図までは判別できない。
+    // 対応候補が複数ある場合は、出現順で一つに絞らない。
+    const forward = new Map<number, number>();
+    const reverse = new Map<number, number>();
+    for (const left of old) {
+      for (const right of next) {
+        if (!sameContext(left, right)) continue;
+        forward.set(left.index, forward.has(left.index) ? -1 : right.index);
+        reverse.set(right.index, reverse.has(right.index) ? -1 : left.index);
+      }
+    }
+    const proposed: [number, number][] = [...forward].filter(([i, j]) => reverse.get(j) === i);
+    if (!proposed.length) return [];
+    const ordered = [...fixed, ...proposed].sort(([i], [j]) => i - j);
+    const limit: number[] = [];
+    let min = Infinity;
+    for (let k = ordered.length - 1; k >= 0; k--) {
+      limit[k] = min;
+      min = Math.min(min, ordered[k][1]);
+    }
+    let max = -1;
+    // 既存の照合を動かさず、順序が競合する候補はどちらも推測で採用しない。
+    return ordered.filter(([i, j], k) => {
+      const matches = forward.get(i) === j && reverse.get(j) === i && max < j && j < limit[k];
+      max = Math.max(max, j);
+      return matches;
+    });
+  }
+
+  /** 同じ構造に対応する部分をたどり、項目と共通参照の対応を集める。 */
+  function commonReferences(before: ChildNode[], after: ChildNode[], pairs: Map<ChildNode, ChildNode>): void {
     if (!before.some(containsReference) || !after.some(containsReference)) return;
     const previous = new Map<number, number>();
     const used = new Set<number>();
@@ -394,7 +538,7 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
       const j = newInline.get(key);
       if (i >= 0 && j !== undefined && j >= 0) {
         pair(i, j);
-        removed.add(before[i]);
+        pairs.set(before[i], after[j]);
       }
     }
     const repeatedTags = new Set<string>();
@@ -413,12 +557,27 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
       const newGap = after.slice(newStart, newEnd).map((_, i) => newStart + i).filter((i) => !used.has(i));
       const oldElements = oldGap.filter((i) => before[i] instanceof Element && !isReference(before[i]));
       const newElements = newGap.filter((j) => after[j] instanceof Element && !isReference(after[j]));
+      if (boundaries.length && oldElements.length && newElements.length) {
+        const fixed: [number, number][] = [];
+        for (let i = oldStart; i < oldEnd; i++) {
+          const j = previous.get(i);
+          if (j !== undefined && newStart <= j && j < newEnd) fixed.push([i, j]);
+        }
+        for (const [i, j] of paragraphMatches(before, after, oldElements, newElements, fixed)) pair(i, j);
+      }
       if (oldElements.length === newElements.length) {
         for (const [k, i] of oldElements.entries()) {
           const j = newElements[k];
           const tag = before[i].nodeName;
           // 複数の項目があるときは、件数が同じでも削除と追加を位置だけで相殺しない。
-          if (tag === after[j].nodeName && !repeatedTags.has(tag)) pair(i, j);
+          if (previous.has(i) || used.has(j) || tag !== after[j].nodeName || repeatedTags.has(tag)) continue;
+          const oldRefs = paragraphReferences(before[i]);
+          const newRefs = paragraphReferences(after[j]);
+          // 同じ参照列や参照の増減だけでは、別段落の同名リンクを共通扱いしない。
+          if (oldRefs.length && (oldRefs.length === newRefs.length
+            ? oldRefs.every((ref, k) => ref === newRefs[k])
+            : oldRefs.some((ref) => newRefs.includes(ref)))) continue;
+          pair(i, j);
         }
       }
       const oldLinks = oldGap.filter((i) => isReference(before[i]));
@@ -432,7 +591,10 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
       for (const [k, i] of oldLinks.entries()) {
         const key = oldKeys[i];
         // 件数の異なる同一リンクは本文の境界で区別できる場合にだけ共通とみなす。
-        if (sameSequence || (oldCounts.get(key) === k && (newCounts.get(key) ?? -1) >= 0)) removed.add(before[i]);
+        const next = newCounts.get(key) ?? -1;
+        if (sameSequence || (oldCounts.get(key) === k && next >= 0)) {
+          pairs.set(before[i], after[newLinks[sameSequence ? k : next]]);
+        }
       }
       oldStart = oldEnd + 1;
       newStart = newEnd + 1;
@@ -442,7 +604,8 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
       const newNode = after[j];
       if (oldNode instanceof Element && newNode instanceof Element && !isReference(oldNode) &&
           !isReference(newNode) && containsReference(oldNode) && containsReference(newNode)) {
-        commonReferences(contentNodes(oldNode), contentNodes(newNode), removed);
+        pairs.set(oldNode, newNode);
+        commonReferences(contentNodes(oldNode), contentNodes(newNode), pairs);
       }
     }
   }
@@ -527,37 +690,36 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
   function overlay(row: HTMLElement, oldPart: DocumentFragment, newPart: DocumentFragment, base: string, target: string): void {
     const oldNodes = contentNodes(oldPart);
     const newNodes = contentNodes(newPart);
-    const matches = orderedMatches(oldNodes.map(blockKey), newNodes.map(blockKey));
-    const removed = new Set<ChildNode>();
-    commonReferences(oldNodes, newNodes, removed);
-    for (const link of removed) link.remove();
-    let oldCursor = 0;
-    let newCursor = 0;
-    for (const [i, j] of [...matches, [oldNodes.length, newNodes.length]]) {
-      appendPart(row, oldNodes.slice(oldCursor, i).filter((node) => !removed.has(node)), base, "deleted");
-      appendPart(row, newNodes.slice(newCursor, j), target, "added");
-      if (j < newNodes.length) appendPart(row, [newNodes[j]], target);
-      oldCursor = i + 1;
-      newCursor = j + 1;
-    }
+    const pairs = new Map<ChildNode, ChildNode>();
+    commonReferences(oldNodes, newNodes, pairs);
+    const diff = detailedDiff(blockKey, orderedMatches, pairs, base, target,
+      (oldCell, newCell) => commonReferences(contentNodes(oldCell), contentNodes(newCell), pairs));
+    appendPart(row, diff.merge(oldNodes, newNodes), target);
   }
 
   /** DOM を壊さずに差分を装飾し、参照を該当の比較側へ束縛する。 */
-  function appendPart(row: HTMLElement, nodes: readonly Node[], version: string, change?: "added" | "deleted"): void {
+  function appendPart(row: HTMLElement, nodes: readonly ChildNode[], version: string, change?: "added" | "deleted"): void {
     if (!nodes.length) return;
     const part = document.createElement("div");
     part.dataset.side = version;
     if (change) {
-      part.className = change;
-      part.setAttribute("aria-label", `${change === "added" ? "変更後" : "変更前"}: ${label(version)}`);
+      const diff = detailedDiff(blockKey, orderedMatches, new Map(), version, version);
+      part.append(...nodes.map((node) =>
+        node.nodeType === Node.TEXT_NODE && !node.textContent?.trim() ? node : diff.whole(node, change)));
+    } else {
+      part.append(...nodes);
     }
-    part.append(...nodes);
     decorate(part, version);
     row.append(part);
   }
 
+  /** 版の比較と同じ短縮IDの対応で、別文書も含めて同一項目を探す。 */
+  function counterpart(section: HtmlSection, version: string): Destination | undefined {
+    return section.shortId ? destinationsByShortId.get(version)?.get(section.shortId) : undefined;
+  }
+
   /** compareRevisions の結果を使って、文書自身と各節の表示を組み立てる。 */
-  function comparison(page: string, base: string, target: string): Column {
+  function comparison(page: string, base: string, target: string, focus?: ComparisonFocus): Column {
     const body = document.createElement("article");
     const oldDoc = documentsByVersion.get(base)?.get(page);
     const newDoc = documentsByVersion.get(target)?.get(page);
@@ -568,63 +730,79 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     const comparison = data.comparisons.find(({ from, to }) => from === base && to === target)!;
     const byBefore = new Map(comparison.changes.map((change) => [change.before, change]));
     const byAfter = new Map(comparison.changes.map((change) => [change.after, change]));
-    const newByShortId = new Map(newSections.map((section) => [section.shortId, section]));
+    const removedDocument = !newDoc && oldDoc && `比較元にだけある文書（比較先で削除）: ${oldDoc.path}`;
     const oldToNew = new Map<string, string>();
     for (const section of oldSections) {
-      if (!section.shortId) continue;
-      const match = newByShortId.get(section.shortId);
-      if (match) oldToNew.set(section.id, match.id);
+      const match = counterpart(section, target);
+      if (match?.doc === newDoc && match) oldToNew.set(section.id, match.section.id);
     }
     for (const { before, after } of order(oldSections, newSections, oldToNew)) {
       const row = document.createElement("section");
-      if (before) row.dataset.before = before;
+      const oldSection = before ? oldById.get(before) : undefined;
+      const newSection = after ? newById.get(after) : undefined;
+      const incoming = !before && newSection ? counterpart(newSection, base) : undefined;
+      const outgoing = !after && oldSection ? counterpart(oldSection, target) : undefined;
+      const beforeId = before ?? incoming?.section.id;
+      const beforeSource = before ? oldDoc : incoming?.doc;
+      if (beforeId) row.dataset.before = beforeId;
       if (after) row.dataset.after = after;
+      const focusBefore = focus?.side === base;
+      const focused = focus?.id !== undefined && focus.id === (focusBefore ? beforeId : after);
       const change = before ? byBefore.get(before) : byAfter.get(after);
-      const beforeId = before ?? change?.before;
-      const beforeSource = before ? oldDoc : beforeId ? destinations.get(base)?.get(beforeId)?.doc : undefined;
-      if (beforeSource && beforeId && after && (change?.changed || change?.pathChanged)) {
-        overlay(row, sectionBody(beforeSource, beforeId, true), sectionBody(newDoc!, after, true), base, target);
+      if (beforeSource && beforeId && after && change?.changed) {
+        overlay(row, sectionBody(beforeSource, beforeId, !incoming), sectionBody(newDoc!, after, true), base, target);
       } else if (after) {
-        appendPart(row, [...sectionBody(newDoc!, after, true).childNodes], target, before || change?.before ? undefined : "added");
+        appendPart(row, [...sectionBody(newDoc!, after, true).childNodes], target, beforeId ? undefined : "added");
       } else if (before) {
-        appendPart(row, [...sectionBody(oldDoc!, before, true).childNodes], base, change?.after ? undefined : "deleted");
+        appendPart(row, [...sectionBody(oldDoc!, before, true).childNodes], base, "deleted");
       }
-      const notes = [change?.renamed && "改名", change?.pathChanged && `配置変更: ${
-        destinations.get(base)?.get(change.before ?? "")?.doc.path ?? ""} → ${
-        destinations.get(target)?.get(change.after ?? "")?.doc.path ?? ""}`,
-        change?.childChanged && "子項目に変更あり", change?.changed && before && after && "仕様自身に変更あり"].filter(Boolean);
+      // 差分の照合が済んでから、表示専用のID行を加える。
+      const headings = [...row.querySelectorAll<HTMLElement>("[data-heading]")];
+      for (const heading of headings) {
+        const id = heading.dataset.heading!;
+        if (change?.renamed && change.before && change.after && (id === change.before || id === change.after)) {
+          addHeadingId(heading, `${change.before} → ${change.after}`);
+          if (!heading.matches(".diff-added, .diff-deleted")) heading.classList.add("diff-modified");
+        } else {
+          addHeadingId(heading, id);
+        }
+      }
+      const placement = outgoing ? `移動先: ${outgoing.doc.path}`
+        : incoming ? `移動元: ${incoming.doc.path}`
+        : change?.pathChanged && beforeSource && newDoc && `配置変更: ${beforeSource.path} → ${newDoc.path}`;
+      const notes = [
+        (!body.childElementCount || (focused && focus.reference)) && removedDocument,
+        placement,
+        before && !after && !outgoing && newDoc && "項目は比較先で削除",
+        change?.renamed && "改名",
+        change?.childChanged && "子項目に変更あり",
+        beforeId && after && (change?.changed ? "仕様自身に変更あり" : focused && focus.reference && "仕様自身に変更なし"),
+      ].filter(Boolean);
       if (notes.length) {
         const note = document.createElement("p");
         note.className = "change-note";
         note.textContent = notes.join(" ／ ");
         row.prepend(note);
       }
-      const checkSection = data.latest === target ? newById.get(after ?? "") : data.latest === base ? oldById.get(before ?? "") : undefined;
+      const checkSection = data.latest === target ? newSection : data.latest === base ? oldSection ?? incoming?.section : undefined;
       if (checkSection) {
-        const candidates = [...row.querySelectorAll<HTMLElement>("[data-heading]")];
-        const heading = candidates.find((item) => item.dataset.heading === checkSection.id &&
-          item.closest("[data-side]")?.getAttribute("data-side") === data.latest) ?? candidates[0];
+        const heading = headings.find((item) => item.dataset.heading === checkSection.id &&
+          item.closest<HTMLElement>("[data-side]")?.dataset.side === data.latest) ?? headings[0];
         if (heading) addCheck(heading, checkSection);
       }
+      if (focused) {
+        const version = focusBefore ? base : target;
+        const heading = headings.find((item) => item.closest<HTMLElement>("[data-side]")?.dataset.side === version) ?? headings[0];
+        if (heading) heading.dataset.scrollTarget = focus.reference ? "reference" : "";
+      }
       body.append(row);
-    }
-    if (route.id) {
-      const before = route.side === base;
-      const row = [...body.children].find((item) => item instanceof HTMLElement &&
-        item.dataset[before ? "before" : "after"] === route.id);
-      const heading = row?.querySelector(`[data-side="${before ? base : target}"] [data-heading]`) ??
-        row?.querySelector("[data-heading]");
-      if (heading instanceof HTMLElement) heading.dataset.scrollTarget = "";
     }
     return { body };
   }
 
-  /** 現在の左右の DOM を移す。戻る履歴はその表示内容を保持する。 */
-  function show(next: Display | undefined, focus?: Column): void {
+  /** 左右の DOM を移し、この表示に渡された位置だけを復元する。 */
+  function show(next: Display | undefined, focus?: Column, positions?: ScrollPositions): void {
     hidePreview();
-    for (const column of columns.children) {
-      if (column instanceof HTMLElement) scrollPositions.set(column, column.scrollTop);
-    }
     display = next;
     const bodies = next ? [next.left.body, ...(next.right ? [next.right.body] : [])] : [];
     columns.replaceChildren(...bodies);
@@ -632,11 +810,25 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     columns.classList.toggle("two", bodies.length === 2);
     back.disabled = history.length === 0;
     syncChecks();
-    for (const body of bodies) body.scrollTop = scrollPositions.get(body) ?? 0;
+    if (next) {
+      next.left.body.scrollTop = positions?.left ?? 0;
+      if (next.right) next.right.body.scrollTop = positions?.right ?? 0;
+    }
     if (focus) {
       const target = focus.body.querySelector("[data-scroll-target]") ??
         (focus.id && findHeading(focus.body, focus.id));
-      if (target) target.scrollIntoView({ block: "start" });
+      if (target) {
+        // ID行も見える位置へ、ページやもう一方の列を動かさずに移動する。
+        const previous = target.previousElementSibling;
+        let start = previous?.matches(".heading-id") ? previous : target;
+        const note = target.getAttribute("data-scroll-target") === "reference"
+          ? target.closest("section")?.querySelector(":scope > .change-note") : undefined;
+        if (note && target.getBoundingClientRect().bottom - note.getBoundingClientRect().top <= focus.body.clientHeight) {
+          start = note;
+        }
+        focus.body.scrollTop += start.getBoundingClientRect().top -
+          focus.body.getBoundingClientRect().top - focus.body.clientTop;
+      }
     }
   }
 
@@ -647,10 +839,20 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
       status.textContent = link.dataset.error ?? "参照先を開けません。";
       return;
     }
-    history.push(display);
-    const right = fullDocument(target.version, target.doc, target.section.id);
+    // 同じ DOM が別の組に移っても、離れる時点の位置は履歴項目ごとに残す。
+    const positions = { left: display.left.body.scrollTop, right: display.right?.body.scrollTop };
+    history.push({ display, positions });
+    const right = route.from ? referenceComparison(target, route.from, route.to)
+      : fullDocument(target.version, target.doc, target.section.id);
     const left = display.right?.body.contains(link) ? display.right : display.left;
-    show({ left, right }, right);
+    show({ left, right }, right, { left: left.body.scrollTop });
+  }
+
+  /** 解決済みの参照先だけを追い、対応がない場合は所属していた文書の削除差分を開く。 */
+  function referenceComparison(destination: Destination, base: string, target: string): Column {
+    const { doc, section, version } = destination;
+    const next = version === base ? counterpart(section, target) : destination;
+    return comparison(next?.doc.key ?? doc.key, base, target, { id: section.id, side: version, reference: true });
   }
 
   /** ホバープレビューは対象自身の本文と、下位の見出しだけを並べる。 */
@@ -701,8 +903,8 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
   /** URL を検証して版の選択と索引または本文を再構成する。 */
   function render(): void {
     const params = new URLSearchParams(location.hash.slice(1));
-    const selected = params.get("to") ?? "current";
-    const target = versions.includes(selected) ? selected : "current";
+    const selected = params.get("to");
+    const target = selected === null ? data.latest ?? "current" : versions.includes(selected) ? selected : "current";
     const base = params.get("from") ?? "";
     route = { page: params.get("page") ?? undefined, to: target, from: data.revisions.includes(base) && base !== target ? base : undefined,
       side: params.get("side") ?? undefined, id: params.get("id") ?? undefined };
@@ -718,7 +920,7 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
     const doc = route.page && targetDocs.get(route.page);
     const baseDocs = route.from && documentsByVersion.get(route.from);
     if (route.page && route.from && (doc || (baseDocs && baseDocs.has(route.page)))) {
-      const left = comparison(route.page, route.from, target);
+      const left = comparison(route.page, route.from, target, route);
       show({ left }, left);
     } else if (doc) {
       const left = fullDocument(target, doc, route.id);
@@ -745,7 +947,8 @@ export function mountHtmlViewer(renderDiagrams: (root: ParentNode) => void): voi
 
   back.addEventListener("click", () => {
     status.textContent = "";
-    show(history.pop());
+    const previous = history.pop();
+    show(previous?.display, undefined, previous?.positions);
   });
   from.addEventListener("change", () => { location.hash = url({ page: route.page, to: route.to, from: from.value }); });
   to.addEventListener("change", () => { location.hash = url({ page: route.page, to: to.value, from: route.from }); });

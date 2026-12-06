@@ -78,6 +78,18 @@ export async function chromium(t: TestContext, executable: string) {
   return {
     evaluate,
     httpRequests,
+    async setViewport(width: number, height: number) {
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, sessionId);
+    },
+    async hover(selector: string) {
+      const { x, y } = await evaluate<{ x: number; y: number }>(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)});
+        element.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const rect = element.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      })()`);
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+    },
     async goOffline() {
       await send("Network.enable", {}, sessionId);
       await send("Network.emulateNetworkConditions", {

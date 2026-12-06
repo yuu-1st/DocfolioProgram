@@ -30,6 +30,8 @@ interface InlineReference {
   readonly linkEnd: number;
 }
 
+type PrepareHeading = (heading: Token, inline: Token) => void;
+
 const markdown = new MarkdownIt({ html: true });
 const headingNumber = /^(?:([0-9]+(?:\.[0-9]+)*\.?)([ \t]+))?/;
 const itemMarker = /^\[([^\]\n]*)\](?:([ \t]+)|$)/;
@@ -58,7 +60,10 @@ function mappedHeading(state: StateBlock, start: number, end: number, silent: bo
   const index = state.tokens.length;
   const matched = stockHeading(state, start, end, silent);
   if (matched && !silent) {
-    state.tokens[index].meta = { column: blockColumn(state, start) };
+    const heading = state.tokens[index];
+    heading.meta = { column: blockColumn(state, start) };
+    const prepare: PrepareHeading | undefined = state.env.prepareHeading;
+    prepare?.(heading, state.tokens[index + 1]);
   }
   return matched;
 }
@@ -123,9 +128,9 @@ markdown.inline.ruler.at("link", mappedLink);
 markdown.block.ruler.before("fence", "math_block", blockMath, { alt: ["paragraph", "reference", "blockquote", "list"] });
 markdown.inline.ruler.after("backticks", "math_inline", inlineMath);
 
-/** Front Matter を除いた本文だけを Markdown として解析する。 */
-export function parseMarkdown(lines: readonly SourceLine[], bodyLine: number): Token[] {
-  return markdown.parse(lines.slice(bodyLine).map(({ text }) => text).join("\n"), {});
+/** Front Matter を除いた本文を解析する。HTML用の見出し整形はインライン解析より先に行う。 */
+export function parseMarkdown(lines: readonly SourceLine[], bodyLine: number, prepareHeading?: PrepareHeading): Token[] {
+  return markdown.parse(lines.slice(bodyLine).map(({ text }) => text).join("\n"), { prepareHeading });
 }
 
 /** HTML でも、共通構文が認識したインラインリンクだけを仕様参照にする。 */

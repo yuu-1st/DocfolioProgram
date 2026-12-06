@@ -108,13 +108,16 @@ HtmlDocument {
   const { document, heading, id, shortId } = entries[0];
   const lines = splitLines(document.source.text);
   const { bodyLine } = frontMatterBoundary(lines);
-  const tokens = parseMarkdown(lines, bodyLine);
-  const byLine = new Map(entries.map((entry) => [entry.heading.headingRange.line, entry.id]));
+  const byLine = new Map(entries.map((entry) => [entry.heading.headingRange.line, entry]));
+  const tokens = parseMarkdown(lines, bodyLine, (open, inline) => {
+    const entry = byLine.get(bodyLine + open.map![0] + 1);
+    if (!entry) return;
+    open.attrSet("data-heading", entry.id);
+    // 正式IDを Markdown のリンクや装飾として解釈させず、番号とタイトルは通常どおり描画する。
+    const { idRange, number, title } = entry.heading;
+    if (idRange) inline.content = number ? `${number} ${title}` : title;
+  });
   for (const token of tokens) {
-    if (token.type === "heading_open") {
-      const formalId = byLine.get(bodyLine + token.map![0] + 1);
-      if (formalId) token.attrSet("data-heading", formalId);
-    }
     if (token.children) decorateLinks(token.children, definitions);
   }
   const path = document.source.path;

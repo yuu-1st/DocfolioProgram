@@ -3,6 +3,7 @@ import { mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { HtmlGenerator, HtmlGenerationInput } from "./editing.js";
 import { buildHtmlContent, currentHtmlVersion, type HtmlContent } from "./html-content.js";
+import { createHtmlDiff } from "./html-diff.js";
 import { connectMermaid } from "./html-mermaid.js";
 import { readRendererAssets, scriptHash } from "./html-renderer-assets.js";
 import { mountHtmlViewer } from "./html-viewer.js";
@@ -14,14 +15,16 @@ import { collectDocuments } from "./workspace.js";
 const style = `
   :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
   body { margin: 0; }
+  /* 本文表示時だけ、実際のヘッダーの高さを除いた領域を本文欄に割り当てる。 */
+  body:has(#columns > article) { display: grid; height: 100dvh; grid-template-rows: auto minmax(0, 1fr); }
   header { position: sticky; top: 0; z-index: 1; background: Canvas; padding: .8rem 1rem; border-bottom: 1px solid GrayText; }
   header label, header a, header button { margin-right: .8rem; }
   header p { margin: .4rem 0 0; }
   #documents { margin: 1rem; }
   #documents:empty { display: none; }
-  #columns { display: grid; grid-template-columns: minmax(0, 1fr); }
+  #columns { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); align-items: start; }
   #columns.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #columns article { padding: 1rem; overflow: auto; height: 82vh; overflow-wrap: anywhere; }
+  #columns article { box-sizing: border-box; padding: 1rem; overflow: auto; max-height: 100%; overflow-wrap: anywhere; }
   #columns.two article + article { border-inline-start: 1px solid GrayText; }
   article section { margin-block: 1rem; }
   table { border-collapse: collapse; }
@@ -37,10 +40,22 @@ const style = `
   .deleted { border-inline-start: 4px solid #a03745; background: #fce4e7; }
   .added a, .deleted a { color: #123aa0; }
   .added pre, .deleted pre { background: #ffffff70; }
+  .diff-modified { background-color: #fff0b3; color: #141414; }
+  .diff-added { background-color: #e2f5e7; color: #141414; text-decoration: none; }
+  .diff-deleted { background-color: #fce4e7; color: #141414; text-decoration: line-through; }
+  :is(.diff-modified, .diff-added, .diff-deleted) a:not(.broken) { color: #123aa0; }
+  .diff-code-line { display: block; min-height: 1lh; }
+  .diff-line { box-decoration-break: clone; }
+  .diff-cell-replaced > :is(del, ins) { display: block; }
+  .diff-deleted :is(td, th) { text-decoration: line-through; }
+  .diff-deleted.diff-formula { text-decoration: none; }
+  .diff-deleted :is(.katex, .katex-error) { display: inline-block; }
   .broken, .added .broken, .deleted .broken { color: #b44247; text-decoration: underline wavy; }
   .heading-check { display: inline-flex; vertical-align: middle; flex-direction: column; align-items: center;
     margin-inline-end: .5rem; }
-  .heading-check small { font-size: .62rem; }
+  .heading-check small, .heading-id { font-size: .62rem; }
+  .heading-id { display: block; margin-block-start: 1rem; overflow-wrap: anywhere; }
+  .heading-id + [data-heading] { margin-block-start: .2rem; }
   #preview { position: fixed; z-index: 2; width: min(30rem, calc(100vw - 1rem)); max-height: 45vh; overflow: auto;
     box-sizing: border-box; padding: .65rem; border: 1px solid GrayText; background: Canvas; color: CanvasText; cursor: pointer; }
 `;
@@ -53,7 +68,7 @@ function embeddedData(data: unknown): string {
 /** 版を含むページを単一ファイルにし、外部スクリプトを許可しない。 */
 async function renderViewer(data: HtmlContent): Promise<string> {
   const assets = await readRendererAssets(data);
-  const script = `(${mountHtmlViewer.toString()})((${connectMermaid.toString()})());`.replace(/\r\n?/g, "\n");
+  const script = `(${mountHtmlViewer.toString()})((${connectMermaid.toString()})(),(${createHtmlDiff.toString()}));`.replace(/\r\n?/g, "\n");
   // srcdoc は親の CSP を継承し、フレーム自身のポリシーでさらに制限する。
   const hashes = [scriptHash(script), ...(assets.mermaid?.hashes ?? [])].join(" ");
   const mermaid = assets.mermaid && { bundle: assets.mermaid.bundle, worker: assets.mermaid.worker };

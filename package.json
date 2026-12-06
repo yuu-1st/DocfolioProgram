@@ -5,12 +5,14 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": ["dist/"],
   "bin": {
     "docfolio": "./dist/cli.js",
     "docfolio-mcp": "./dist/mcp.js"
   },
   "scripts": {
     "build": "tsc",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.ts"
   },
