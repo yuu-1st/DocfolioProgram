@@ -3,7 +3,7 @@ import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { on, once } from "node:events";
 import fs from "node:fs/promises";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -497,12 +497,13 @@ test("保存プロセスが途中で終了すると、待っていた書込み�
 });
 
 test("先行statusの読取りに阻まれた書込みも、後続statusより先に反映される", { timeout: 5000 }, async (t) => {
-  const { root, session } = await fixture(t);
-  const first = childOperation(t, root, "status-hold");
+  const { root, history, session } = await fixture(t);
+  await rm(join(history, ".docfolio-writers"), { recursive: true });
+  const first = childOperation(t, root, "--auto-sync", "status-hold");
   assert.deepEqual(await first.next(), { phase: "reading" });
-  const writer = childOperation(t, root, "start-hold");
+  const writer = childOperation(t, root, "--auto-sync", "start-hold");
   assert.deepEqual(await writer.next(), { phase: "waiting" });
-  const later = childOperation(t, root, "status-watch");
+  const later = childOperation(t, root, "--auto-sync", "status-watch");
   assert.deepEqual(await later.next(), { phase: "waiting" });
   first.child.send("continue");
   const original = await first.next();
@@ -530,9 +531,10 @@ test("単独htmlは通知ファイルなしで実行待ちを知らせ、status�
     assert.deepEqual(await snapshot(root), before);
   };
 
-  const first = childOperation(t, root, "status-hold");
+  await rm(join(history, ".docfolio-writers"), { recursive: true });
+  const first = childOperation(t, root, "--auto-sync", "status-hold");
   assert.deepEqual(await first.next(), { phase: "reading" });
-  const rendering = childOperation(t, root, "html-hold");
+  const rendering = childOperation(t, root, "--auto-sync", "html-hold");
   assert.deepEqual(await rendering.next(), { phase: "waiting" });
   await unchanged();
   first.child.send("continue");
@@ -540,13 +542,13 @@ test("単独htmlは通知ファイルなしで実行待ちを知らせ、status�
   assert.equal(original.phase, "result");
   await first.exited;
   // 最初のstatusは終了済み、htmlは待機地点で停止中。後続statusはhtml自身の通知を待つ。
-  const later = childOperation(t, root, "status");
+  const later = childOperation(t, root, "--auto-sync", "status");
   assert.deepEqual(await later.next(), { phase: "waiting" });
   await unchanged();
 
   rendering.child.send("continue");
   assert.deepEqual(await rendering.next(), { phase: "generating" });
-  const during = childOperation(t, root, "status");
+  const during = childOperation(t, root, "--auto-sync", "status");
   assert.deepEqual(await during.next(), { phase: "waiting" });
   await unchanged();
 
@@ -568,6 +570,43 @@ test("単独htmlは通知ファイルなしで実行待ちを知らせ、status�
   assert.deepEqual(rejected.historyWrites, [], "中断検査より前にもHistoryにファイルを作らない");
   assert.deepEqual(await snapshot(root), interrupted);
   assert.deepEqual((await session.status()).interruptions, [{ kind: "residue", paths: ["History/partial.tmp"] }]);
+});
+
+test("同期ディレクトリを初回確認後に失うと、待機中の書込み・statusと読取り中のstatusは再作成せず停止する", { timeout: 5000 }, async (t) => {
+  const { root, history } = await fixture(t);
+  const directory = join(history, ".docfolio-writers");
+  await rm(directory, { recursive: true });
+  const reader = childOperation(t, root, "--auto-sync", "status-hold");
+  assert.deepEqual(await reader.next(), { phase: "reading" });
+  const writer = childOperation(t, root, "--auto-sync", "start-hold");
+  const status = childOperation(t, root, "--auto-sync", "status-wait-hold");
+  assert.deepEqual(await writer.next(), { phase: "waiting" });
+  assert.deepEqual(await status.next(), { phase: "waiting" });
+
+  // IPC通知で初回確認を通過したことを確認してから、待機通知も含めて別名に退避する。
+  await rename(directory, join(root, "detached-writers"));
+  const before = await snapshot(root);
+  const expectNoWrites = async () => {
+    await assert.rejects(lstat(directory), { code: "ENOENT" });
+    assert.deepEqual(await snapshot(root), before);
+  };
+  writer.child.send("continue");
+  const failure = await writer.next();
+  assert.equal(failure.phase, "error");
+  assert.equal(failure.code, "interrupted");
+  await expectNoWrites();
+
+  for (const child of [status, reader]) {
+    child.child.send("continue");
+    const response = await child.next();
+    assert.equal(response.phase, "result");
+    assert.equal(response.result.state, null);
+    assert.equal(response.result.interruptions.length, 1);
+    const [interruption] = response.result.interruptions;
+    assert.equal(interruption.kind, "indeterminate");
+    assert.match(interruption.reason, /History\/\.docfolio-writers\b/);
+    await expectNoWrites();
+  }
 });
 
 test("同期領域・ファイルの欠落と不正をstatusで診断し、自動修復しない", async (t) => {

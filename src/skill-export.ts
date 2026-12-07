@@ -23,6 +23,11 @@ ${Object.values(commandCatalog).map(({ usage, description }) => `- \`${usage}\` 
 初期化後に Skill 出力を選べる。非対話または JSON 出力では質問しない。
 変更ありの \`commit\` では \`--summary\` または Draft に変更概要が必要。
 
+CLI・MCP の同期領域を使う通常操作（\`status\` を含む）は、最初の同期確認で
+\`History/.docfolio-writers/\` が欠落していれば、既存の同期用 SQLite が正常な場合に限り
+空の同期ディレクトリを作る。同期用 SQLite が欠落・異常の場合や同名のファイル・リンクがある場合は
+修復しない。実行途中で同期ディレクトリが失われても、同じ実行中は再作成しない。
+
 ## 実行例
 
 \`\`\`sh
@@ -42,7 +47,7 @@ docfolio export-skill --output .github/skills/docfolio
 ## MCP
 
 同じプロジェクトルートから \`docfolio-mcp\` を stdio で起動する。
-\`init\` と \`export-skill\` を除く各コマンドに \`doc_\` で始まるツールがある
+\`init\`、\`repair-sync\`、\`export-skill\` は CLI 専用。それ以外の各コマンドに \`doc_\` で始まるツールがある
 （コマンドのハイフンをアンダースコアに置換）。ツールの既定出力は JSON。
 
 ## 失敗時の確認

@@ -348,22 +348,25 @@ export async function inspectStore(paths: SessionPaths): Promise<StoreInspection
 }
 
 /** 管理状態を読取り時点から変わっていない場合にだけ置き換える。 */
-export async function saveManagement(paths: SessionPaths, bytes: Buffer, expected: string): Promise<void> {
-  await replaceFile(paths.history, stateName, bytes, expected);
+export async function saveManagement(paths: SessionPaths, bytes: Buffer, expected: string, check: () => Promise<void>): Promise<void> {
+  await replaceFile(paths.history, stateName, bytes, expected, check);
 }
 
 /** 読戻し済みの版を公開する唯一の書込み。 */
-export async function publishIndex(paths: SessionPaths, index: StoreControl["index"], revision: RevisionSummary): Promise<void> {
-  await replaceFile(paths.history, indexName, jsonBytes([...index.value, revision]), index.hash);
+export async function publishIndex(
+  paths: SessionPaths, index: StoreControl["index"], revision: RevisionSummary, check: () => Promise<void>,
+): Promise<void> {
+  await replaceFile(paths.history, indexName, jsonBytes([...index.value, revision]), index.hash, check);
 }
 
 /** 複数ファイルを更新する前に、判定に必要な情報を排他的に確定する。 */
-export async function recordOperation(paths: SessionPaths, operation: Operation): Promise<void> {
-  await replaceFile(paths.history, operationName, jsonBytes(operation), null);
+export async function recordOperation(paths: SessionPaths, operation: Operation, check: () => Promise<void>): Promise<void> {
+  await replaceFile(paths.history, operationName, jsonBytes(operation), null, check);
 }
 
 /** 全更新終了後にだけ操作記録を消す。 */
-export async function finishOperation(paths: SessionPaths): Promise<void> {
+export async function finishOperation(paths: SessionPaths, check: () => Promise<void>): Promise<void> {
   await requireDirectory(paths.history);
+  await check();
   await unlink(join(paths.history, operationName));
 }

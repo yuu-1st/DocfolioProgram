@@ -6,15 +6,17 @@ import { DatabaseSync } from "node:sqlite";
 import timers from "node:timers/promises";
 import { EditingSession } from "../../dist/index.js";
 
-const [root, action, oldId, newId] = process.argv.slice(2);
+const [root, ...args] = process.argv.slice(2);
+const syncMode = args[0] === "--auto-sync" ? (args.shift(), "create-if-missing") : undefined;
+const [action, oldId, newId] = args;
 const history = join(root, "History");
 const watchHtml = action === "html-hold" || action === "html-probe";
 const historyWrites = [];
-const session = watchHtml ? new EditingSession(root, async () => {
+const session = new EditingSession(root, watchHtml ? async () => {
   process.send({ phase: "generating" });
   if (action === "html-hold") await new Promise((resolve) => process.once("message", resolve));
   return { ok: false, reason: "テスト: 生成失敗" };
-}) : new EditingSession(root);
+} : undefined, syncMode);
 const exec = DatabaseSync.prototype.exec;
 let reportedWait = false;
 let reportedPending = false;
@@ -49,7 +51,7 @@ if (action === "commit-hold" || action === "status-hold") {
   };
 }
 
-if (action === "start-hold" || action === "html-hold") {
+if (action === "start-hold" || action === "html-hold" || action === "status-wait-hold") {
   const delay = timers.setTimeout;
   let held = false;
   timers.setTimeout = (...args) => {

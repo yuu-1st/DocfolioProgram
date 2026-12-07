@@ -113,18 +113,23 @@ export function isWriteTemporary(name: string): boolean {
 }
 
 /** 同じディレクトリで先に全文を書き、既存ファイルを切り詰めずに公開する。 */
-export async function replaceFile(directory: string, name: string, bytes: Buffer, expected: string | null): Promise<void> {
+export async function replaceFile(
+  directory: string, name: string, bytes: Buffer, expected: string | null, check?: () => Promise<void>,
+): Promise<void> {
   await requireDirectory(directory);
   const path = join(directory, name);
   if (await fileHash(path) !== expected) throw new Error(`書込み前にファイルが変更されました: ${path}`);
   const mode = (await inspectPath(path))?.mode;
   const temporary = join(directory, `.docfolio-write-${randomUUID()}.tmp`);
+  if (check) await check();
   await writeNew(temporary, bytes, mode === undefined ? undefined : mode & 0o777);
   if (expected === null) {
+    if (check) await check();
     await link(temporary, path);
     await unlink(temporary);
   } else {
     if (await fileHash(path) !== expected) throw new Error(`書込み中にファイルが変更されました: ${path}`);
+    if (check) await check();
     await rename(temporary, path);
   }
 }

@@ -2,14 +2,17 @@
 import { Server, specTypeSchemas } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod/v4";
-import { commandCatalog, isCommandName } from "./command-catalog.js";
+import { commandCatalog, type CommandName } from "./command-catalog.js";
 import { commandFailure, renderResult, runCommand } from "./commands.js";
 import { resolveProjectDocuments } from "./project-config.js";
 import { reason } from "./session-store.js";
 
-const tools = Object.keys(commandCatalog)
-  .filter(isCommandName)
-  .filter((name) => name !== "init" && name !== "export-skill")
+// CLI コマンドの追加で MCP の公開範囲が変わらないようにする。
+const mcpCommands = [
+  "status", "advance-a", "advance-b", "start", "commit", "check", "format",
+  "id-rename", "id-map", "read", "questions", "view", "html",
+] as const satisfies readonly CommandName[];
+const tools = mcpCommands
   .map((command) => ({ command, name: `doc_${command.replaceAll("-", "_")}` }));
 
 /** SDK の stdio を使い、入力違反も CLI と同じ構造化 tool error で返す。 */

@@ -129,7 +129,7 @@ export async function checkWorkspaceFormat(workspace: DocumentWorkspace): Promis
 }
 
 /** 内容を書き切ってから Edit 内のパスを置き換え、元の inode を変更しない。 */
-async function writeDocument(root: string, path: string, text: string): Promise<void> {
+async function writeDocument(root: string, path: string, text: string, check?: () => Promise<void>): Promise<void> {
   let directory = root;
   const segments = path.split("/");
   for (const part of segments.slice(0, -1)) {
@@ -141,6 +141,7 @@ async function writeDocument(root: string, path: string, text: string): Promise<
   const original = await openDocument(filename, constants.O_WRONLY);
   const stat = await original.stat({ bigint: true }).finally(() => original.close());
   const temporary = join(directory, `.docfolio-format-${randomUUID()}.tmp`);
+  if (check) await check();
   const handle = await open(temporary, "wx", 0o600);
   try {
     try {
@@ -153,6 +154,7 @@ async function writeDocument(root: string, path: string, text: string): Promise<
     if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) {
       throw new Error("整形中に文書が差し替わりました。");
     }
+    if (check) await check();
     await rename(temporary, filename);
   } catch (error) {
     try {
@@ -165,7 +167,7 @@ async function writeDocument(root: string, path: string, text: string): Promise<
 }
 
 /** 編集中かつ中断がない場合だけ不適合ファイルを更新し、失敗箇所以降は処理しない。 */
-export async function formatWorkspace(workspace: DocumentWorkspace): Promise<FormatWriteResult> {
+export async function formatWorkspace(workspace: DocumentWorkspace, check?: () => Promise<void>): Promise<FormatWriteResult> {
   requireWorkspace(workspace, true);
   const root = workspace.documentRoot;
   const documents = await collectDocuments(root);
@@ -174,7 +176,7 @@ export async function formatWorkspace(workspace: DocumentWorkspace): Promise<For
     const { text, lines } = formatDocument(doc.text);
     if (!lines.length) continue;
     try {
-      await writeDocument(root, doc.path, text);
+      await writeDocument(root, doc.path, text, check);
     } catch (cause) {
       return { ok: false, written, failed: { path: doc.path, cause } };
     }

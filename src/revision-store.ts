@@ -154,11 +154,12 @@ export async function readRevision(
 /** 不変データを排他的に作成し、読戻しを完了するまで index は変更しない。 */
 export async function stageRevision(
   history: string, version: string, documents: readonly DocumentSource[],
-  ids: readonly RevisionId[], renames: readonly RenamePair[], previousVersion?: string,
+  ids: readonly RevisionId[], renames: readonly RenamePair[], previousVersion: string | undefined, check: () => Promise<void>,
 ): Promise<void> {
   await requireDirectory(history);
   const directory = versionDirectory(history, version);
   const manifest = documents.map(({ path, text }) => ({ path, sha256: sha256(text) }));
+  await check();
   await mkdir(directory, { mode: 0o700 });
   for (const [index, { text }] of documents.entries()) {
     await writeNew(join(directory, snapshotName(index)), await compress(Buffer.from(text)));

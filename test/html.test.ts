@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
-import test from "node:test";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { runCommand } from "../dist/commands.js";
 import type { HtmlContent } from "../dist/html-content.js";
 import { document, files, publish, scratch, workspace } from "./fixtures/html-workspace.ts";
 
@@ -160,4 +161,128 @@ test("重複診断とHTML置換の失敗では従来のHTML・資材を保ち、
   await session.html();
   assert.equal(data(await readFile(html, "utf8")).latest, second);
   assert.deepEqual(await files(root, sourceDirs), published);
+});
+
+async function loseSyncDuringPublication(t: TestContext, root: string, command: "commit" | "html",
+  entry: string, boundary: "before" | "after" | "read-failure") {
+  const arrivals = join(root, "History", ".docfolio-writers");
+  // CLI・MCP共通のコマンド経路で初回だけ補完させる。競合相手や待機時間は使わない。
+  await rm(arrivals, { recursive: true });
+  let removed = false;
+  const removeArrivals = async () => {
+    await rm(arrivals, { recursive: true });
+    removed = true;
+  };
+  const open = fs.open;
+  const openMock = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    // ロック取得後、一時ファイルを書き終えてから既存の公開先を再読取りする地点。
+    if (boundary !== "after" && !removed && args[0] === entry &&
+        (await readdir(dirname(entry))).some((name) => name.endsWith(".tmp"))) {
+      await removeArrivals();
+      if (boundary === "read-failure") throw new Error("テスト: 既存HTMLの読取り失敗");
+    }
+    return open(...args);
+  });
+  const originalRename = fs.rename;
+  const renameMock = t.mock.method(fs, "rename", async (...args: Parameters<typeof originalRename>) => {
+    await originalRename(...args);
+    if (boundary === "after" && args[1] === entry) await removeArrivals();
+  });
+  syncBuiltinESMExports();
+  let result: Awaited<ReturnType<typeof runCommand>>;
+  try {
+    result = await runCommand(command, command === "commit" ? { summary: "次版", next: "次回メモ" } : {},
+      { projectRoot: root, documentsRoot: async () => root });
+  } finally {
+    openMock.mock.restore();
+    renameMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(removed, "ロック取得後の指定境界で補完済みの同期領域を消失させる");
+  await assert.rejects(lstat(arrivals), { code: "ENOENT" }, "同じ実行中に同期領域を再作成しない");
+  assert.equal(result.ok, false, JSON.stringify(result.value));
+  return result.value as {
+    reason: string; code?: string; interruptions?: readonly { kind: string; reason: string }[];
+    completed?: string; revision?: { version: string; summary: string };
+  };
+}
+
+test("commit: ロック取得後に同期領域を失ったとき、履歴indexの公開前後を区別する", async (t) => {
+  for (const boundary of ["before", "after"] as const) {
+    await t.test(boundary === "before" ? "index公開直前" : "index公開直後", async (t) => {
+      const root = await scratch(t);
+      const { session, edit } = await workspace(root);
+      const guide = join(edit, "guide.md");
+      const original = document("guide", "初版");
+      const updated = document("guide", "次版");
+      await session.start();
+      await writeFile(guide, original);
+      const first = await publish(session, "初版");
+      const { editingVersion } = await session.start();
+      await writeFile(guide, updated);
+      const index = join(root, "History", "index.json");
+      const beforeIndex = await readFile(index);
+      const unchangedDirs = ["Edit", "Draft", "Html", join("History", first)];
+      const before = await files(root, unchangedDirs);
+      const state = join(root, "History", "state.json");
+      const beforeState = await readFile(state);
+
+      const failure = await loseSyncDuringPublication(t, root, "commit", index, boundary);
+      if (boundary === "before") {
+        assert.equal(failure.code, "interrupted");
+        assert.equal(failure.completed, undefined);
+        assert.match(failure.interruptions?.find(({ kind }) => kind === "indeterminate")?.reason ?? "",
+          /History\/\.docfolio-writers\b/);
+        assert.deepEqual(await readFile(index), beforeIndex);
+        assert.deepEqual((await session.listRevisions()).map(({ version }) => version), [first]);
+      } else {
+        assert.partialDeepStrictEqual(failure, {
+          completed: "publication", kind: "published", failed: "post-publication", retry: "status",
+          revision: { version: editingVersion, summary: "次版" },
+        });
+        assert.match(failure.reason, /History\/\.docfolio-writers\b/);
+        const revisions = await session.listRevisions();
+        assert.deepEqual(revisions.map(({ version }) => version), [first, editingVersion]);
+        assert.deepEqual(revisions.at(-1), failure.revision);
+        assert.deepEqual((await session.restoreRevision(editingVersion)).documents, [{ path: "guide.md", text: updated }]);
+      }
+      assert.deepEqual(await readFile(state), beforeState, "消失後に管理状態を書き換えない");
+      assert.deepEqual(await files(root, unchangedDirs), before, "既存保存版・編集内容・Draft・HTMLを保持する");
+    });
+  }
+});
+
+test("html: ロック取得後に同期領域を失ったとき、既存HTMLの保持と公開済みの報告を区別する", async (t) => {
+  for (const [boundary, label] of [
+    ["before", "HTML公開直前"], ["read-failure", "公開前の読取り失敗と同時"], ["after", "HTML公開直後"],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const root = await scratch(t);
+      const { session, edit, html } = await workspace(root);
+      const guide = join(edit, "guide.md");
+      await writeFile(guide, document("guide", "既存の題名"));
+      await session.html();
+      const asset = join(root, "Html", "existing-asset.txt");
+      await writeFile(asset, "既存の別資材");
+      const originalAsset = await readFile(asset);
+      const originalPage = await readFile(html);
+      await writeFile(guide, document("guide", "今回生成する題名"));
+      const before = await files(root, sourceDirs);
+
+      const failure = await loseSyncDuringPublication(t, root, "html", html, boundary);
+      assert.equal(failure.code, "interrupted");
+      assert.match(failure.interruptions?.find(({ kind }) => kind === "indeterminate")?.reason ?? "",
+        /History\/\.docfolio-writers\b/);
+      if (boundary === "after") {
+        assert.match(failure.reason, /HTML\s*は公開済み/);
+        assert.equal(side(await readFile(html, "utf8"), "current").documents[0].title, "今回生成する題名");
+      } else {
+        assert.doesNotMatch(failure.reason, /HTML\s*は公開済み/);
+        assert.deepEqual(await readFile(html), originalPage);
+      }
+      assert.deepEqual(await readFile(asset), originalAsset);
+      assert.deepEqual((await readdir(dirname(html))).sort(), ["existing-asset.txt", "index.html"]);
+      assert.deepEqual(await files(root, sourceDirs), before);
+    });
+  }
 });

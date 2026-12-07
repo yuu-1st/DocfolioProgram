@@ -1,12 +1,16 @@
 import { z } from "zod/v4";
+import { buildDocumentIndex, checkRenameMappings } from "./check.js";
 import { commandCatalog, type CommandName } from "./command-catalog.js";
+import { parseDocument } from "./document.js";
 import { EditingError, EditingSession } from "./editing.js";
 import { initializeProject, InitWriteError } from "./init.js";
-import { hasStoreEvidence, reason, sessionPaths } from "./session-store.js";
+import { readRevision, type RestoredRevision } from "./revision-store.js";
+import { repairSessionSync } from "./session-lock.js";
+import { hasStoreEvidence, inspectStore, reason, sessionPaths } from "./session-store.js";
 import { exportSkill } from "./skill-export.js";
 import { SpecQueryError } from "./spec-content.js";
-import { inspectPath } from "./store-files.js";
-import { WorkspaceError } from "./workspace.js";
+import { inspectPath, resolveDocumentsRoot } from "./store-files.js";
+import { collectDocuments, WorkspaceError } from "./workspace.js";
 
 type OutputFormat = "text" | "json" | "md";
 
@@ -56,7 +60,7 @@ async function openSession(context: CommandContext): Promise<EditingSession> {
   if (!(await inspectPath(root))?.isDirectory() || !(await hasStoreEvidence(sessionPaths(root)))) {
     throw new EditingError("uninitialized", "Documents が未初期化です。init を実行してください。");
   }
-  return new EditingSession(root);
+  return new EditingSession(root, undefined, "create-if-missing");
 }
 
 /** 引数をすべて検査してから、操作に必要な入出力だけを開始する。 */
@@ -84,9 +88,66 @@ async function runInit({ documentsPath }: { documentsPath?: string }, { projectR
   }
 }
 
+/** 通常の書込みロックを取らずに History を検査し、同期ディレクトリの修復だけを許可する。 */
+async function runRepairSync(_: unknown, context: CommandContext): Promise<CommandResult> {
+  const root = await context.documentsRoot();
+  if (!(await inspectPath(root))) throw new EditingError("uninitialized", "Documents が未初期化です。");
+  const paths = sessionPaths(await resolveDocumentsRoot(root));
+  const { initialized, index, management, interruptions } = await inspectStore(paths);
+  if (interruptions.length) {
+    throw new EditingError("interrupted", "管理データに異常または中断状態があるため、同期領域を修復できません。", { interruptions });
+  }
+  if (!initialized || !index || !management) throw new EditingError("uninitialized", "Documents の History が未初期化です。");
+
+  // 配置だけでなく、公開された保存版の内容も既存の読取り検証で確認する。
+  let latest: RestoredRevision | undefined;
+  const usedShortIds = new Set<string>();
+  for (const revision of index.value) {
+    try {
+      const restored = await readRevision(paths.history, revision, latest?.version);
+      checkRepairShortIds(restored, latest, usedShortIds);
+      for (const { shortId } of restored.ids) usedShortIds.add(shortId);
+      latest = restored;
+    } catch (error) {
+      throw new EditingError("interrupted", `公開済みの ${revision.version} を確認できません: ${reason(error)}`, {}, { cause: error });
+    }
+  }
+
+  // inspectStore が管理状態と最新公開版の一致を確認済み。本文全体の検証は公開時に行う。
+  const { pendingRenames } = management.value.state;
+  if (pendingRenames.length) {
+    const documents = (await collectDocuments(paths.edit)).map(parseDocument);
+    const diagnostics = checkRenameMappings(buildDocumentIndex(documents), {
+      baseIds: new Set(latest?.ids.map(({ id }) => id)), pairs: pendingRenames,
+    });
+    if (diagnostics.length) {
+      throw new EditingError("interrupted", "改名の仮登録が基準版または編集中のIDと整合しません。", { diagnostics });
+    }
+  }
+  return success(await repairSessionSync(paths.history));
+}
+
+/** 修復時だけ、直前版からの短縮 ID の継承と過去番号の再利用禁止を検証する。 */
+function checkRepairShortIds(
+  revision: RestoredRevision, previous: RestoredRevision | undefined, usedShortIds: ReadonlySet<string>,
+): void {
+  const previousIds = new Map(previous?.ids.map(({ id, shortId }) => [id, shortId]));
+  const oldNames = new Map(revision.renames.map(({ oldId, newId }) => [newId, oldId]));
+  for (const { id, shortId } of revision.ids) {
+    const inherited = previousIds.get(oldNames.get(id) ?? id);
+    if (inherited !== undefined && shortId !== inherited) {
+      throw new Error(`継続するIDの短縮IDが変わっています: ${id} (${inherited} → ${shortId})`);
+    }
+    if (inherited === undefined && usedShortIds.has(shortId)) {
+      throw new Error(`継承できない短縮IDが再利用されています: ${id} (${shortId})`);
+    }
+  }
+}
+
 const execute = {
   init: define(commandCatalog.init.input, runInit),
   status: define(commandCatalog.status.input, async (_, context) => success(await (await openSession(context)).status())),
+  "repair-sync": define(commandCatalog["repair-sync"].input, runRepairSync),
   "advance-a": define(commandCatalog["advance-a"].input, async (_, context) => success(await (await openSession(context)).advance("A"))),
   "advance-b": define(commandCatalog["advance-b"].input, async (_, context) => success(await (await openSession(context)).advance("B"))),
   start: define(commandCatalog.start.input, async (_, context) => success(await (await openSession(context)).start())),

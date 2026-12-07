@@ -7,6 +7,7 @@ import { createHtmlDiff } from "./html-diff.js";
 import { connectMermaid } from "./html-mermaid.js";
 import { readRendererAssets, scriptHash } from "./html-renderer-assets.js";
 import { mountHtmlViewer } from "./html-viewer.js";
+import { SessionLockError } from "./session-lock.js";
 import { reason } from "./session-store.js";
 import type { ComparisonSide } from "./spec-content.js";
 import { fileHash, inspectPath, requireDirectory } from "./store-files.js";
@@ -115,14 +116,18 @@ function currentIds(input: HtmlGenerationInput, latest: ComparisonSide | undefin
 }
 
 /** 全文を同じディレクトリで書き終えてから一度の rename で既存の入口を置き換える。 */
-async function publishHtml(directory: string, page: string): Promise<void> {
+async function publishHtml(directory: string, page: string, check?: () => Promise<void>): Promise<void> {
   // ページが完成してから、欠落している出力先だけを補う。
-  if (!(await inspectPath(directory))) await mkdir(directory);
+  if (!(await inspectPath(directory))) {
+    if (check) await check();
+    await mkdir(directory);
+  }
   await requireDirectory(directory);
   const entry = join(directory, "index.html");
   const previous = await fileHash(entry);
   const mode = (await inspectPath(entry))?.mode;
   const temporary = join(directory, `.docfolio-html-${randomUUID()}.tmp`);
+  if (check) await check();
   const handle = await open(temporary, "wx", mode === undefined ? 0o600 : mode & 0o777);
   try {
     try {
@@ -132,6 +137,7 @@ async function publishHtml(directory: string, page: string): Promise<void> {
       await handle.close();
     }
     if (await fileHash(entry) !== previous) throw new Error("生成中に既存の index.html が変更されました。");
+    if (check) await check();
     await rename(temporary, entry);
   } catch (error) {
     try {
@@ -154,9 +160,10 @@ export const generateHtml: HtmlGenerator = async (input) => {
       ids: currentIds(input, saved.at(-1)),
     };
     const page = await renderViewer(buildHtmlContent(input.projectId, saved, current));
-    await publishHtml(input.htmlRoot, page);
+    await publishHtml(input.htmlRoot, page, input.beforePublish);
     return { ok: true };
   } catch (error) {
+    if (error instanceof SessionLockError) throw error;
     return { ok: false, reason: reason(error) };
   }
 };

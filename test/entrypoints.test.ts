@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
+import { EditingSession, type EditingStatus, type Interruption } from "../dist/index.js";
 import { cli, cliJson, connectMcp, scratch, sharedCommands, snapshot, toolName } from "./fixtures/entrypoints.ts";
 
 const queryCommands = ["read", "questions", "view"];
@@ -11,7 +12,7 @@ const revision = "v1.0.0";
 const fromTo = ["--from", revision, "--to", revision];
 const doc = (id: string, title: string) => `---\nid: ${id}\nkind: feature\n---\n# ${title}\n`;
 
-test("CLI 15コマンド: 不明・欠落・排他・改名ペア・形式違反を処理前に拒否する", { timeout: 90_000 }, async (t) => {
+test("CLI 16コマンド: 不明・欠落・排他・改名ペア・形式違反を処理前に拒否する", { timeout: 90_000 }, async (t) => {
   const root = await scratch(t);
   cliJson(root, ["init", "--documents-path", "Docs"]);
   cliJson(root, ["start"]);
@@ -21,7 +22,7 @@ test("CLI 15コマンド: 不明・欠落・排他・改名ペア・形式違反
   await writeFile(join(root, "Docs/Edit/guide.md"), doc("guide", "編集中の手引き"));
   const before = await snapshot(root);
 
-  for (const command of ["init", ...sharedCommands, "export-skill"]) {
+  for (const command of ["init", "repair-sync", ...sharedCommands, "export-skill"]) {
     assert.match(cliJson(root, [command, "--unexpected"], 1).reason, /未知の引数.*--unexpected/);
     if (!queryCommands.includes(command)) {
       const required: Record<string, string[]> = {
@@ -234,6 +235,321 @@ test("初期化済みで Html ディレクトリだけがなくても html で�
   cliJson(root, ["html"]);
   assert.match(await readFile(join(docs, "Html/index.html"), "utf8"), /<html\b/i);
   assert.deepEqual((await snapshot(docs)).filter(({ path }) => path !== "Html" && !path.startsWith("Html/")), before);
+});
+
+const syncDirectory = ".docfolio-writers";
+const syncFile = ".docfolio-writer.sqlite";
+const repairArgs = ["repair-sync"];
+const repairDocs = "RepairDocs";
+const historyPath = join(repairDocs, "History");
+const syncPath = join(historyPath, syncDirectory);
+
+async function publishForRepair(root: string, additionalId?: string) {
+  cliJson(root, ["init", "--documents-path", repairDocs]);
+  const docs = join(root, repairDocs);
+  // 保存版の作成だけに公開APIを使い、HTML生成は修復テストの前提にしない。
+  const session = new EditingSession(docs, () => ({ ok: true }));
+  await session.start();
+  const guide = join(docs, "Edit/guide.md");
+  await writeFile(guide, doc("guide", "保存済みの手引き"));
+  if (additionalId) await writeFile(join(docs, "Edit", `${additionalId}.md`), doc(additionalId, "追加の仕様"));
+  const published = await session.commit({ summary: "検証用の公開版", next: "次回のメモ" });
+  assert.ok(published.ok && published.kind === "published");
+  assert.equal(published.revision.version, revision);
+  return { docs, guide, session };
+}
+
+function withoutCreatedSync(entries: Awaited<ReturnType<typeof snapshot>>) {
+  return entries.filter(({ path }) => path !== syncPath).map(({ path, mode, ino, ...rest }) =>
+    path === historyPath ? { path, mode, ino } : { path, mode, ino, ...rest });
+}
+
+test("repair-sync: 設定先の保存版を保持して欠落ディレクトリだけを作成し、再実行では変更しない", async (t) => {
+  const root = await scratch(t);
+  const { docs, guide } = await publishForRepair(root);
+  cliJson(root, ["start"]);
+  await writeFile(guide, doc("guide", "編集中の手引き"));
+  await rm(join(docs, "Html"), { recursive: true });
+  const healthy = cliJson(root, ["status"]);
+  assert.equal(healthy.latestRevision, revision);
+  assert.deepEqual(healthy.interruptions, []);
+  const readArgs = ["read", "--revision", revision, "--id", "guide"];
+  const saved = cliJson(root, readArgs);
+  assert.match(JSON.stringify(saved), /保存済みの手引き/);
+
+  const target = join(root, syncPath);
+  await rm(target, { recursive: true });
+  const before = await snapshot(root);
+  const mcp = await connectMcp(t, root);
+  assert.deepEqual(await snapshot(root), before, "MCP起動だけでは同期領域を作成しない");
+  for (const args of [["--documents-path", "elsewhere"], ["elsewhere"]]) {
+    assert.match(cliJson(root, [...repairArgs, ...args], 1).reason, /未知の引数/);
+  }
+  assert.deepEqual(await snapshot(root), before, "コマンド固有の引数は受け付けず書き込まない");
+
+  const { stdout } = cli(root, repairArgs);
+  assert.ok(stdout.includes(target), "設定先の修復対象パスを表示する");
+  assert.match(stdout, /\bcreated\b/);
+  assert.deepEqual(await readdir(target), [], "空のディレクトリだけを作成する");
+  const repaired = await snapshot(root);
+  // 作成に伴う親ディレクトリの時刻・サイズの変化だけは許容する。
+  assert.deepEqual(withoutCreatedSync(repaired), withoutCreatedSync(before));
+  assert.deepEqual(cliJson(root, repairArgs), { path: target, outcome: "unchanged" });
+  assert.deepEqual(cliJson(root, ["status"]), healthy);
+  assert.deepEqual(JSON.parse(await mcp.call("doc_status")), healthy);
+  assert.deepEqual(cliJson(root, readArgs), saved);
+  assert.deepEqual(await snapshot(root), repaired, "再実行と読取りは修復済みの状態を変えない");
+});
+
+for (const surface of ["CLI", "MCP"]) {
+  test(`${surface}: statusと後続操作は必要なときだけ同期ディレクトリを補完し、永続データは保持する`, async (t) => {
+    const root = await scratch(t);
+    const { guide, session } = await publishForRepair(root);
+    const started = await session.start();
+    await writeFile(guide, doc("guide", "編集中の手引き"));
+    const mcp = surface === "MCP" ? await connectMcp(t, root) : undefined;
+    const call = async (command: string, flags: string[] = [], args = {}) => mcp
+      ? JSON.parse(await mcp.call(toolName(command), args))
+      : cliJson(root, [command, ...flags]);
+    const target = join(root, syncPath);
+    const missing = async () => {
+      await rm(target, { recursive: true });
+      await assert.rejects(lstat(target), { code: "ENOENT" });
+      return snapshot(root);
+    };
+    const expectOnlyDirectoryAdded = async (before: Awaited<ReturnType<typeof snapshot>>) => {
+      assert.ok((await lstat(target)).isDirectory());
+      assert.deepEqual(await readdir(target), []);
+      const after = await snapshot(root);
+      assert.deepEqual(withoutCreatedSync(after), withoutCreatedSync(before));
+      return after;
+    };
+
+    const before = await missing();
+    const result = await call("status");
+    assert.equal(result.latestRevision, revision);
+    assert.deepEqual(result.state, started);
+    assert.deepEqual(result.interruptions, []);
+    assert.deepEqual(result.changes, { added: [], modified: ["guide.md"], deleted: [] });
+    const created = await expectOnlyDirectoryAdded(before);
+    assert.deepEqual(await call("status"), result);
+    assert.deepEqual(await snapshot(root), created, "同期領域があればstatusは何も変更しない");
+
+    const missingAgain = await missing();
+    const saved = await call("read", ["--revision", revision, "--id", "guide"], { revision, id: "guide" });
+    assert.match(JSON.stringify(saved), /保存済みの手引き/);
+    assert.deepEqual(await snapshot(root), missingAgain, "同期を使わない版の照会では補完しない");
+    // 編集中に再度startしても管理状態は変わらない。同期領域だけは、この操作でも必要になる。
+    assert.deepEqual(await call("start"), started);
+    await expectOnlyDirectoryAdded(missingAgain);
+  });
+}
+
+test("CLI・MCP: 不正な同期用SQLiteや同名エントリーがあれば補完せず診断する", async (t) => {
+  const cases: [string, RegExp, (root: string, directory: string, sqlite: string) => Promise<unknown>][] = [
+    ["SQLiteが欠落", /\.docfolio-writer\.sqlite\b/, (_, __, sqlite) => rm(sqlite)],
+    ["SQLiteが非空", /\.docfolio-writer\.sqlite\b/, (_, __, sqlite) => writeFile(sqlite, "既存データ")],
+    ["SQLiteのリンク数が2", /\.docfolio-writer\.sqlite\b/, (root, _, sqlite) => link(sqlite, join(root, "other-link"))],
+    ["SQLiteが別の空ファイルへのsymlink", /\.docfolio-writer\.sqlite\b/, async (root, _, sqlite) => {
+      const empty = join(root, "empty");
+      await rename(sqlite, empty);
+      await symlink(empty, sqlite);
+    }],
+    ["同期ディレクトリと同名の通常ファイル", /\.docfolio-writers\b/, (_, path) => writeFile(path, "既存ファイル")],
+    ["同期ディレクトリと同名のsymlink", /\.docfolio-writers\b/, async (root, path) => {
+      const target = join(root, "other-directory");
+      await mkdir(target);
+      await symlink(target, path, "dir");
+    }],
+    ["同期ディレクトリと同名のリンク切れ", /\.docfolio-writers\b/, (_, path) => symlink("missing-target", path)],
+  ];
+  for (const [label, expected, damage] of cases) {
+    await t.test(label, async (t) => {
+      const root = await scratch(t);
+      cliJson(root, ["init", "--documents-path", repairDocs]);
+      const target = join(root, syncPath);
+      await rm(target, { recursive: true });
+      await damage(root, target, join(root, historyPath, syncFile));
+      const mcp = await connectMcp(t, root);
+      const before = await snapshot(root);
+      const expectDiagnostic = (interruptions: readonly Interruption[]) => {
+        assert.equal(interruptions.length, 1);
+        const [interruption] = interruptions;
+        assert.equal(interruption.kind, "indeterminate");
+        assert.match(interruption.reason, expected);
+      };
+      const expectStatus = ({ state, interruptions }: EditingStatus) => {
+        assert.equal(state, null);
+        expectDiagnostic(interruptions);
+      };
+      expectStatus(cliJson(root, ["status"]));
+      assert.deepEqual(await snapshot(root), before, "CLI statusは変更しない");
+      expectStatus(JSON.parse(await mcp.call("doc_status")));
+      assert.deepEqual(await snapshot(root), before, "MCP statusは変更しない");
+      const expectRefusal = ({ code, interruptions }: { code: string; interruptions: readonly Interruption[] }) => {
+        assert.equal(code, "interrupted");
+        expectDiagnostic(interruptions);
+      };
+      expectRefusal(cliJson(root, ["start"], 1));
+      assert.deepEqual(await snapshot(root), before, "CLI startは変更しない");
+      expectRefusal(JSON.parse(await mcp.call("doc_start", {}, true)));
+      assert.deepEqual(await snapshot(root), before, "MCP startは変更しない");
+    });
+  }
+});
+
+test("repair-sync: 同期領域・SQLite・保存版の異常や未初期化を変更なしで拒否する", async (t) => {
+  const cases: [string, RegExp, (root: string, directory: string, sqlite: string) => Promise<unknown>][] = [
+    ["同期ディレクトリが通常ファイル", /\.docfolio-writers\b/, (_, path) => writeFile(path, "既存ファイル")],
+    ["同期ディレクトリが実ディレクトリへのsymlink", /\.docfolio-writers\b/, async (root, path) => {
+      const target = join(root, "other-directory");
+      await mkdir(target);
+      await symlink(target, path, "dir");
+    }],
+    ["同期ディレクトリがリンク切れ", /\.docfolio-writers\b/, (_, path) => symlink("missing-target", path)],
+    ["SQLiteが欠落", /\.docfolio-writer\.sqlite\b/, (_, __, sqlite) => rm(sqlite)],
+    ["SQLiteが非空", /\.docfolio-writer\.sqlite\b/, (_, __, sqlite) => writeFile(sqlite, "既存データ")],
+    ["SQLiteのリンク数が2", /\.docfolio-writer\.sqlite\b/, (root, _, sqlite) => link(sqlite, join(root, "other-link"))],
+    ["SQLiteが別の空ファイルへのsymlink", /\.docfolio-writer\.sqlite\b/, async (root, _, sqlite) => {
+      const empty = join(root, "empty");
+      await rename(sqlite, empty);
+      await symlink(empty, sqlite);
+    }],
+  ];
+  async function expectRefusal(root: string, expected: RegExp) {
+    const before = await snapshot(root);
+    assert.match(cliJson(root, repairArgs, 1).reason, expected);
+    assert.deepEqual(await snapshot(root), before, "拒否時は作成・置換・書換えを行わない");
+  }
+  for (const [label, expected, damage] of cases) {
+    await t.test(label, async (t) => {
+      const root = await scratch(t);
+      cliJson(root, ["init", "--documents-path", repairDocs]);
+      const directory = join(root, syncPath);
+      await rm(directory, { recursive: true });
+      await damage(root, directory, join(root, historyPath, syncFile));
+      await expectRefusal(root, expected);
+    });
+  }
+  await t.test("ストアの管理データが破損", async (t) => {
+    const root = await scratch(t);
+    cliJson(root, ["init", "--documents-path", repairDocs]);
+    await rm(join(root, syncPath), { recursive: true });
+    await writeFile(join(root, historyPath, "state.json"), "{");
+    await expectRefusal(root, /管理データ/);
+  });
+  await t.test("保存版の本文が破損", async (t) => {
+    const root = await scratch(t);
+    await publishForRepair(root);
+    await rm(join(root, syncPath), { recursive: true });
+    await writeFile(join(root, historyPath, revision, "0.md.gz"), gzipSync(doc("guide", "改変された本文")));
+    await expectRefusal(root, /v1\.0\.0/);
+  });
+  await t.test("初期化前は、同期用SQLiteだけがあっても拒否", async (t) => {
+    const root = await scratch(t);
+    await expectRefusal(root, /未初期化/);
+    const history = join(root, "notes/Documents/History");
+    await mkdir(history, { recursive: true });
+    await writeFile(join(history, syncFile), "");
+    // 有効なSQLiteだけではストアにならない。管理データ欠落としての診断も許容する。
+    await expectRefusal(root, /未初期化|管理データ/);
+  });
+});
+
+test("repair-sync CREV-001: 既存の通知に対応するSQLiteの異常を拒否し、健全な残留は保持する", async (t) => {
+  const root = await scratch(t);
+  cliJson(root, ["init", "--documents-path", repairDocs]);
+  const target = join(root, syncPath);
+  const id = "c305c2a9-a04a-497d-a163-2eed9e6ba593";
+  const sqlite = join(target, `${id}.sqlite`);
+  await writeFile(join(target, `${id}.pending`), "");
+  for (const label of ["SQLite欠落", "SQLite非空"]) {
+    if (label === "SQLite非空") await writeFile(sqlite, "非空の同期ファイル");
+    const before = await snapshot(root);
+    assert.ok(cliJson(root, repairArgs, 1).reason.includes(`${id}.sqlite`), label);
+    assert.deepEqual(await snapshot(root), before, label);
+  }
+
+  await writeFile(sqlite, "");
+  const before = await snapshot(root);
+  assert.deepEqual(cliJson(root, repairArgs), { path: target, outcome: "unchanged" });
+  assert.deepEqual(await snapshot(root), before, "健全な通知とSQLiteを開いて変更したり削除したりしない");
+});
+
+test("repair-sync CREV-002: 仮登録を基準版と照合するが、無関係な編集中の本文不備は許容する", async (t) => {
+  const root = await scratch(t);
+  const { docs, session } = await publishForRepair(root);
+  await session.start();
+  const pair = { oldId: "guide", newId: "guide-new" };
+  await session.idRename([pair]);
+  await writeFile(join(docs, "Edit/incomplete.md"), "# まだ正式IDがない本文\n");
+
+  const target = join(root, syncPath);
+  await rm(target, { recursive: true });
+  const statePath = join(root, historyPath, "state.json");
+  const valid = await readFile(statePath, "utf8");
+  const state = JSON.parse(valid);
+  const invalidPair = { ...pair, oldId: "never-published" };
+  state.state.pendingRenames = [invalidPair];
+  await writeFile(statePath, JSON.stringify(state));
+  const invalidBefore = await snapshot(root);
+  const refusal = cliJson(root, repairArgs, 1);
+  assert.equal(refusal.code, "interrupted");
+  assert.deepEqual(refusal.diagnostics.map(({ code, pair }: { code: string; pair: typeof invalidPair }) => ({ code, pair })),
+    [{ code: "old-id-not-in-base", pair: invalidPair }]);
+  assert.deepEqual(await snapshot(root), invalidBefore);
+
+  await writeFile(statePath, valid);
+  const before = await snapshot(root);
+  assert.deepEqual(cliJson(root, repairArgs), { path: target, outcome: "created" });
+  assert.deepEqual(await readdir(target), []);
+  assert.deepEqual(withoutCreatedSync(await snapshot(root)), withoutCreatedSync(before));
+});
+
+test("repair-sync CREV-003: 正当な改名と再登場を許容し、継続番号の変更と廃止番号の再利用を拒否する", async (t) => {
+  const root = await scratch(t);
+  const { docs, session } = await publishForRepair(root, "returning");
+  const retired = join(docs, "Edit/returning.md");
+  const renamed = "guide-new";
+  await session.start();
+  await session.idRename([{ oldId: "guide", newId: renamed }]);
+  await rm(retired);
+  const second = await session.commit({ summary: "手引きの改名と仕様の廃止" });
+  assert.ok(second.ok && second.kind === "published");
+  await session.start();
+  await writeFile(retired, doc("returning", "再登場した仕様"));
+  const third = await session.commit({ summary: "仕様の再登場" });
+  assert.ok(third.ok && third.kind === "published");
+  const latest = third.revision.version;
+  const retiredId = (await session.restoreRevision(revision)).ids.find(({ id }) => id === "returning")?.shortId;
+  assert.ok(retiredId);
+
+  const target = join(root, syncPath);
+  await rm(target, { recursive: true });
+  const before = await snapshot(root);
+  assert.deepEqual(cliJson(root, repairArgs), { path: target, outcome: "created" });
+  assert.deepEqual(await readdir(target), []);
+  assert.deepEqual(withoutCreatedSync(await snapshot(root)), withoutCreatedSync(before));
+  await rm(target, { recursive: true });
+
+  const idsPath = join(root, historyPath, latest, "ids.json");
+  const ids: { id: string; shortId: string }[] = JSON.parse(await readFile(idsPath, "utf8"));
+  // 形式・版内一意性は保ち、短縮IDの版間契約だけを壊す。
+  for (const [id, shortId, diagnosis] of [
+    [renamed, "S-999", /継続.*短縮ID/],
+    ["returning", retiredId, /短縮ID.*再利用/],
+  ] as const) {
+    assert.ok(ids.some((entry) => entry.id === id));
+    assert.ok(ids.every((entry) => entry.shortId !== shortId));
+    await writeFile(idsPath, JSON.stringify(ids.map((entry) => entry.id === id ? { ...entry, shortId } : entry)));
+    const damagedBefore = await snapshot(root);
+    const refusal = cliJson(root, repairArgs, 1);
+    assert.equal(refusal.code, "interrupted");
+    assert.ok(refusal.reason.includes(latest), refusal.reason);
+    assert.ok(refusal.reason.includes(id), refusal.reason);
+    assert.match(refusal.reason, diagnosis);
+    assert.deepEqual(await snapshot(root), damagedBefore);
+  }
 });
 
 test("旧形式だけのHistoryと、破損・管理ファイル欠落・旧形式との混在をCLI・MCPで区別する", async (t) => {

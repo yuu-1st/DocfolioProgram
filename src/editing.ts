@@ -14,7 +14,9 @@ import {
   type ActiveState, type Boundary, type EditingState, type RevisionSummary, type WaitingState,
 } from "./revision-data.js";
 import { allocateRevisionIds, readRevision, stageRevision, type RestoredRevision } from "./revision-store.js";
-import { initializeSessionLocks, isSessionLock, SessionLockError, withSessionStatus, withSessionWriter } from "./session-lock.js";
+import {
+  initializeSessionLocks, isSessionLock, SessionLockError, withSessionStatus, withSessionWriter, type SessionSyncMode,
+} from "./session-lock.js";
 import {
   draftName, finishOperation, inspectStore, lacksStoreMetadata, loadIndex, loadManagement, managementBytes, publishIndex, readDraft,
   reason, recordOperation, saveManagement, seedStore, sessionPaths,
@@ -35,7 +37,11 @@ export class EditingError extends Error {
   /** 事前条件・検証・中断・I/O を区別し、文書診断は構造化したまま伝える。 */
   constructor(
     readonly code: EditingErrorCode, message: string,
-    readonly details: { readonly diagnostics?: readonly CheckDiagnostic[]; readonly interruptions?: readonly Interruption[] } = {},
+    readonly details: {
+      readonly diagnostics?: readonly CheckDiagnostic[];
+      readonly interruptions?: readonly Interruption[];
+      readonly written?: readonly string[];
+    } = {},
     options?: ErrorOptions,
   ) {
     super(message, options);
@@ -94,6 +100,8 @@ export interface HtmlGenerationInput {
   readonly revisions: readonly RevisionSummary[];
   readonly pendingRenames: readonly RenamePair[];
   readonly restoreRevision: (version: string) => Promise<RestoredRevision>;
+  /** 渡された場合は出力公開の直前に呼ぶ。出力の準備前にも呼び出せ、失敗時は公開しない。 */
+  readonly beforePublish?: () => Promise<void>;
 }
 
 export type HtmlGenerationResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -103,13 +111,17 @@ export type HtmlGenerator = (input: HtmlGenerationInput) => HtmlGenerationResult
 interface WriteContext extends StoreControl {
   readonly paths: SessionPaths;
   readonly base: RestoredRevision | null;
+  readonly checkArrivals: () => Promise<void>;
+}
+
+/** 状態や同期領域の異常を、status で確認すべき中断として返す。 */
+function interrupted(interruptions: readonly Interruption[], options?: ErrorOptions): EditingError {
+  return new EditingError("interrupted", "status で中断状態を確認し、手作業で復旧してください。", { interruptions }, options);
 }
 
 /** 状態が壊れている場合は、書込みを試みる前に停止する。 */
 function requireHealthy(interruptions: readonly Interruption[]): void {
-  if (interruptions.length) {
-    throw new EditingError("interrupted", "status で中断状態を確認し、手作業で復旧してください。", { interruptions });
-  }
+  if (interruptions.length) throw interrupted(interruptions);
 }
 
 /** 版管理データがまだないときに、暗黙の初期化は行わない。 */
@@ -176,14 +188,30 @@ function copyMappings(changes: readonly RenamePair[]): RenamePair[] {
 }
 
 /** 実行中の書込みを待ってから、操作側の中断確認と更新を一続きで行う。 */
-async function withWriter<T>(paths: SessionPaths, run: () => Promise<T>, notification?: "file" | "shared-lock"): Promise<T> {
+async function withWriter<T>(paths: SessionPaths, run: (check: () => Promise<void>) => Promise<T>,
+  notification?: "file" | "shared-lock", mode?: SessionSyncMode,
+  afterCompletionFailure?: (result: T, error: EditingError) => T): Promise<T> {
+  let completed: { result: T } | undefined;
   try {
-    return await withSessionWriter(paths.history, run, notification);
+    return await withSessionWriter(paths.history, async (check) => {
+      const result = await run(check);
+      completed = { result };
+      return result;
+    }, notification, mode);
   } catch (error) {
-    if (error instanceof EditingError) throw error;
-    if (error instanceof SessionLockError) requireHealthy([{ kind: "indeterminate", reason: error.message }]);
-    throw new EditingError("io", `${reason(error)} 書込みに失敗しました。status で状態を確認してください。`, {}, { cause: error });
+    const failure = error instanceof EditingError ? error : error instanceof SessionLockError
+      ? interrupted([{ kind: "indeterminate", reason: error.message }], { cause: error })
+      : new EditingError("io", `${reason(error)} 書込みに失敗しました。status で状態を確認してください。`, {}, { cause: error });
+    // 終了時の再検査や通知削除は、それまでの公開や部分成功を取り消さない。
+    if (completed && afterCompletionFailure) return afterCompletionFailure(completed.result, failure);
+    throw failure;
   }
+}
+
+/** 部分成功の理由欄でも、終了時に判明した同期領域の診断を失わない。 */
+function completionFailureReason(error: EditingError, previous?: string): string {
+  const current = error.cause instanceof SessionLockError ? error.cause.message : error.message;
+  return previous && previous !== current ? `${previous}（終了時: ${current}）` : current;
 }
 
 /** パス解決済みの Documents で、init が History を用意した後にだけ呼ぶ。 */
@@ -198,7 +226,8 @@ export async function initializeRevisionStore(documentsRoot: string): Promise<{ 
 
 /** 解決済みの Documents を操作する。HTML 生成器は必要に応じて呼出元から差し替えられる。 */
 export class EditingSession {
-  constructor(readonly documentsRoot: string, private readonly generateHtml: HtmlGenerator = defaultHtmlGenerator) {}
+  constructor(readonly documentsRoot: string, private readonly generateHtml: HtmlGenerator = defaultHtmlGenerator,
+    private readonly syncMode: SessionSyncMode = "require-existing") {}
 
   /** 対象の Documents を操作開始時に確認する。パス探索は行わない。 */
   private async paths(): Promise<SessionPaths> {
@@ -207,7 +236,8 @@ export class EditingSession {
   }
 
   /** 毎回ディスクから中断状態を再判定し、検査済みの最新公開版だけを書込み側へ渡す。 */
-  private async mutate<T>(run: (context: WriteContext) => Promise<T>, notification?: "file" | "shared-lock"): Promise<T> {
+  private async mutate<T>(run: (context: WriteContext) => Promise<T>, notification?: "file" | "shared-lock",
+    afterCompletionFailure?: (result: T, error: EditingError) => T): Promise<T> {
     const paths = await this.paths();
     if (!(await inspectPath(paths.history))?.isDirectory()) {
       requireHealthy((await inspectStore(paths)).interruptions);
@@ -216,7 +246,7 @@ export class EditingSession {
     const names = await readdir(paths.history);
     if (!names.length) throw uninitialized();
     if (lacksStoreMetadata(names)) requireHealthy((await inspectStore(paths)).interruptions);
-    return withWriter(paths, async () => {
+    return withWriter(paths, async (checkArrivals) => {
       const { interruptions, index, management } = await inspectStore(paths);
       requireHealthy(interruptions);
       if (!index || !management) throw uninitialized();
@@ -229,8 +259,9 @@ export class EditingSession {
           requireHealthy([{ kind: "indeterminate", reason: reason(error) }]);
         }
       }
-      return run({ paths, index, management, base });
-    }, notification);
+      await checkArrivals();
+      return run({ paths, index, management, base, checkArrivals });
+    }, notification, this.syncMode, afterCompletionFailure);
   }
 
   /** 同じ Documents の書込み待ちがなくなってから、途中ではない状態を返す。 */
@@ -241,7 +272,7 @@ export class EditingSession {
     const names = await readdir(paths.history);
     if (!names.length) throw uninitialized();
     try {
-      return await withSessionStatus(paths.history, () => this.readStatus(paths));
+      return await withSessionStatus(paths.history, () => this.readStatus(paths), this.syncMode);
     } catch (error) {
       if (!(error instanceof SessionLockError)) throw error;
       if (lacksStoreMetadata(names)) {
@@ -360,14 +391,14 @@ export class EditingSession {
 
   /** 待機状態から開始し、開始済みなら保存済みの編集中状態を返す。 */
   async start(): Promise<ActiveState> {
-    return this.mutate(async ({ paths, management }) => {
+    return this.mutate(async ({ paths, management, checkArrivals }) => {
       const { state, projectId } = management.value;
       if (state.editingVersion !== null) return state;
       const started: ActiveState = {
         latestRevision: state.latestRevision, editingVersion: nextVersion(state.latestRevision, state.nextBoundary),
         nextBoundary: null, pendingRenames: [], beforeStart: state,
       };
-      await saveManagement(paths, managementBytes(projectId, started), management.hash);
+      await saveManagement(paths, managementBytes(projectId, started), management.hash, checkArrivals);
       return started;
     });
   }
@@ -375,13 +406,13 @@ export class EditingSession {
   /** 待機中の区切りだけを変更する。A は B に置き換えられない。 */
   async advance(boundary: Exclude<Boundary, null>): Promise<{ state: WaitingState; nextVersion: string }> {
     if (boundary !== "A" && boundary !== "B") throw new EditingError("boundary-conflict", "区切りは A または B を指定してください。");
-    return this.mutate(async ({ paths, management }) => {
+    return this.mutate(async ({ paths, management, checkArrivals }) => {
       const { state, projectId } = management.value;
       if (state.latestRevision === null) throw new EditingError("no-revision", "最初の確定前に区切りを設定できません。");
       if (state.editingVersion !== null) throw new EditingError("already-editing", "編集中に区切りを設定できません。");
       if (state.nextBoundary === "A" && boundary === "B") throw new EditingError("boundary-conflict", "設定済みの区切り A を B に変更できません。");
       const advanced = state.nextBoundary === boundary ? state : waitingState(state.latestRevision, boundary);
-      if (advanced !== state) await saveManagement(paths, managementBytes(projectId, advanced), management.hash);
+      if (advanced !== state) await saveManagement(paths, managementBytes(projectId, advanced), management.hash, checkArrivals);
       return { state: advanced, nextVersion: nextVersion(state.latestRevision, boundary) };
     });
   }
@@ -389,7 +420,7 @@ export class EditingSession {
   /** 文書・仮登録を検証し、変更ありのときだけ保存版を公開して後処理に進む。 */
   async commit(input: CommitInput = {}): Promise<CommitResult> {
     const { summary, next } = input;
-    return this.mutate(async ({ paths, management, index, base }) => {
+    return this.mutate<CommitResult>(async ({ paths, management, index, base, checkArrivals }) => {
       const { projectId } = management.value;
       const state = requireEditing(management.value.state);
       const documents = await collectDocuments(paths.edit);
@@ -398,7 +429,7 @@ export class EditingSession {
       if (!check.ok) throw new EditingError("validation", "文書の検証に失敗しました。", { diagnostics: check.diagnostics });
       const changes = documentChanges(documents, base?.documents ?? []);
       if (!changes.added.length && !changes.modified.length && !changes.deleted.length && !state.pendingRenames.length) {
-        await saveManagement(paths, managementBytes(projectId, state.beforeStart), management.hash);
+        await saveManagement(paths, managementBytes(projectId, state.beforeStart), management.hash, checkArrivals);
         return { ok: true, kind: "unchanged", state: state.beforeStart };
       }
       const draftBefore = await readDraft(paths);
@@ -417,33 +448,38 @@ export class EditingSession {
       const ids = await allocateRevisionIds(paths.history, index.value, check.index, base, state.pendingRenames);
       const managementAfter = managementBytes(projectId, waitingState(version));
       const draftHash = draftBefore === null ? null : sha256(draftBefore);
-      await stageRevision(paths.history, version, documents, ids, state.pendingRenames, base?.version);
+      await stageRevision(paths.history, version, documents, ids, state.pendingRenames, base?.version, checkArrivals);
       await recordOperation(paths, {
         kind: "commit", version, state: { before: management.hash, after: sha256(managementAfter) },
         draft: { before: draftHash, after: sha256(draftAfter) },
-      });
+      }, checkArrivals);
       const revision = { version, createdAt: new Date().toISOString(), summary: description };
-      await publishIndex(paths, index, revision);
+      await publishIndex(paths, index, revision, checkArrivals);
       try {
-        await saveManagement(paths, managementAfter, management.hash);
-        await replaceFile(paths.draft, draftName, draftAfter, draftHash);
-        await finishOperation(paths);
+        await saveManagement(paths, managementAfter, management.hash, checkArrivals);
+        await replaceFile(paths.draft, draftName, draftAfter, draftHash, checkArrivals);
+        await finishOperation(paths, checkArrivals);
       } catch (error) {
         return { ok: false, kind: "published", revision, failed: "post-publication", reason: reason(error), retry: "status" };
       }
       try {
-        await this.generate(paths, projectId, [...index.value, revision], []);
+        await this.generate(paths, projectId, [...index.value, revision], [], checkArrivals);
       } catch (error) {
         return { ok: false, kind: "published", revision, failed: "html", reason: reason(error), retry: "html" };
       }
       return { ok: true, kind: "published", revision };
+    }, undefined, (result, error) => {
+      if (result.kind !== "published") throw error;
+      if (!result.ok) return { ...result, reason: completionFailureReason(error, result.reason) };
+      return { ok: false, kind: "published", revision: result.revision, failed: "post-publication",
+        reason: `HTML は公開済みです。${completionFailureReason(error)}`, retry: "status" };
     });
   }
 
   /** 手編集済みの対応だけを検証して登録する。文書や Draft は変更しない。 */
   async idMap(change: RenamePair): Promise<{ registered: RenamePair }> {
     const [pair] = copyMappings([change]);
-    return this.mutate(async ({ paths, management, base }) => {
+    return this.mutate(async ({ paths, management, base, checkArrivals }) => {
       const state = requireEditing(management.value.state);
       const documents = (await collectDocuments(paths.edit)).map(parseDocument);
       const pendingRenames = [...state.pendingRenames, pair];
@@ -451,7 +487,7 @@ export class EditingSession {
         baseIds: new Set(base?.ids.map(({ id }) => id)), pairs: pendingRenames,
       });
       if (diagnostics.length) throw new EditingError("validation", "改名対応を登録できません。", { diagnostics });
-      await saveManagement(paths, managementBytes(management.value.projectId, { ...state, pendingRenames }), management.hash);
+      await saveManagement(paths, managementBytes(management.value.projectId, { ...state, pendingRenames }), management.hash, checkArrivals);
       return { registered: pair };
     });
   }
@@ -459,7 +495,7 @@ export class EditingSession {
   /** 一括適用結果を検証してから、操作記録・ファイル・仮登録の順で書く。 */
   async idRename(changes: readonly RenamePair[]): Promise<{ written: readonly string[]; registered: readonly RenamePair[] }> {
     const pairs = copyMappings(changes);
-    return this.mutate(async ({ paths, management, base }) => {
+    return this.mutate(async ({ paths, management, base, checkArrivals }) => {
       const state = requireEditing(management.value.state);
       const baseIds = new Set(base?.ids.map(({ id }) => id));
       const plan = planRename(await collectDocuments(paths.edit), baseIds, state.pendingRenames, pairs);
@@ -470,13 +506,13 @@ export class EditingSession {
       for (const file of files) {
         if (await fileHash(await documentPath(paths.edit, file.path)) !== file.before) throw new Error(`文書が変更されました: ${file.path}`);
       }
-      await recordOperation(paths, { kind: "rename", files, state: { before: management.hash, after: sha256(updated) } });
+      await recordOperation(paths, { kind: "rename", files, state: { before: management.hash, after: sha256(updated) } }, checkArrivals);
       for (const [index, file] of files.entries()) {
         const filename = await documentPath(paths.edit, file.path);
-        await replaceFile(dirname(filename), basename(filename), Buffer.from(plan.files[index].after), file.before);
+        await replaceFile(dirname(filename), basename(filename), Buffer.from(plan.files[index].after), file.before, checkArrivals);
       }
-      await saveManagement(paths, updated, management.hash);
-      await finishOperation(paths);
+      await saveManagement(paths, updated, management.hash, checkArrivals);
+      await finishOperation(paths, checkArrivals);
       return { written: files.map(({ path }) => path), registered: pairs };
     });
   }
@@ -502,31 +538,45 @@ export class EditingSession {
 
   /** 既存の整形処理へ、ディスクで確かめた管理状態を渡す。 */
   async format(): Promise<FormatWriteResult> {
-    return this.mutate(({ paths, management }) => {
+    return this.mutate(({ paths, management, checkArrivals }) => {
       requireEditing(management.value.state);
-      return formatWorkspace({ documentRoot: paths.edit, initialized: true, editing: true, interruption: null });
+      return formatWorkspace({ documentRoot: paths.edit, initialized: true, editing: true, interruption: null }, checkArrivals);
+    }, undefined, (result, error) => {
+      if (!result.ok) {
+        return { ...result, failed: { ...result.failed,
+          cause: new Error(completionFailureReason(error, reason(result.failed.cause)), { cause: result.failed.cause }) } };
+      }
+      throw new EditingError(error.code, error.message, { ...error.details, written: result.written }, { cause: error });
     });
   }
 
   /** HTML 生成の再実行用。版管理・Draft は更新せず、書込み禁止中は生成器を呼ばない。 */
   async html(): Promise<void> {
-    return this.mutate(({ paths, management, index }) =>
-      this.generate(paths, management.value.projectId, index.value, management.value.state.pendingRenames), "shared-lock");
+    return this.mutate(({ paths, management, index, checkArrivals }) =>
+      this.generate(paths, management.value.projectId, index.value, management.value.state.pendingRenames, checkArrivals),
+      "shared-lock", (_result, error) => {
+        throw new EditingError(error.code, `HTML は公開済みです。${error.message}`, error.details, { cause: error });
+      });
   }
 
   /** 成功を明示した生成器だけを成功として扱う。 */
   private async generate(
     paths: SessionPaths, projectId: string, revisions: readonly RevisionSummary[], pendingRenames: readonly RenamePair[],
+    checkArrivals: () => Promise<void>,
   ): Promise<void> {
     try {
       if (await inspectPath(paths.html)) await requireDirectory(paths.html);
+      await checkArrivals();
       const result = await this.generateHtml({
         documentsRoot: paths.root, documentRoot: paths.edit, htmlRoot: paths.html, projectId,
         revisions: revisions.map((revision) => ({ ...revision })), pendingRenames: pendingRenames.map((pair) => ({ ...pair })),
         restoreRevision: (version) => restore(paths, revisions, version),
+        beforePublish: checkArrivals,
       });
       if (result?.ok !== true) throw new Error(result?.reason ?? "HTML 生成器が成功を返しませんでした。");
     } catch (error) {
+      if (error instanceof SessionLockError) throw error;
+      await checkArrivals();
       throw new EditingError("html-failed", reason(error), {}, { cause: error });
     }
   }

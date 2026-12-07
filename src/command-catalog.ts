@@ -16,6 +16,8 @@ export const commandCatalog = {
   init: { input: z.strictObject({ documentsPath: filePath.optional() }),
     usage: "init [--documents-path <パス>]", description: "設定と Documents の不足する構成を初期化する。" },
   status: { input: empty, usage: "status", description: "保存版・編集状態・未確定変更・中断を確認する。" },
+  "repair-sync": { input: empty, usage: "repair-sync",
+    description: "CLI 専用。対象への書込みを止めてから、欠落した同期ディレクトリだけを復旧する。" },
   "advance-a": { input: empty, usage: "advance-a", description: "次回の編集区切りを A にする。" },
   "advance-b": { input: empty, usage: "advance-b", description: "次回の編集区切りを B にする。" },
   start: { input: empty, usage: "start", description: "編集を開始する。" },
