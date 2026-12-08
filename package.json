@@ -1,6 +1,6 @@
 {
   "name": "docfolio",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -21,7 +21,7 @@
   "dependencies": {
     "@modelcontextprotocol/server": "2.3.1",
     "katex": "^0.18.10",
-    "markdown-it": "^14.3.1",
+    "markdown-it": "^14.3.3",
     "mermaid": "^12.4.1",
     "yaml": "^2.8.2",
     "zod": "4.6.6"
